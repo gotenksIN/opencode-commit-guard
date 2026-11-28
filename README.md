@@ -1,7 +1,7 @@
 # opencode-commit-guard
 
 This OpenCode V2 plugin checks Git commit messages before an agent runs `git commit`.
-It requires `@opencode/plugin` 2.4.1 or newer.
+It requires `@opencode/plugin` 2.4.1 or newer and `effect` 4.1.0 or newer.
 
 ## Overview
 
@@ -55,33 +55,18 @@ Set options on the plugin entry:
 
 The plugin rejects unknown options, including `requireSignoff`.
 
-## Quick start
+## Usage
 
-1. Call `commit_context` before your first commit in a session and checkout.
-   Set `workdir` if the repository is not the session directory, for example `commit_context({ workdir: "my-repo" })`.
-2. Run the returned command immediately and unchanged through the `shell` tool, in the foreground, with that workdir.
-   Do not run it in the background, wrap it, or chain another command onto it.
-3. Commit only after the shell result reports `Frozen commit baseline`.
-   That report also lists the commit rules for the checkout.
-   If the report is missing, call `commit_context` again with the same workdir for status and next steps.
+1. Ask your agent to commit changes in your repository.
+2. Before the first commit in a session and checkout, your agent calls `commit_context` and runs the returned capture command in the foreground shell.
+   Approve that shell command when OpenCode prompts you.
+3. Wait for `Frozen commit baseline` in the shell output.
+   That report confirms the active baseline and lists the commit rules for the checkout.
 
-`RECEIPT_OK` in the shell output confirms only that the capture file was written.
+`RECEIPT_OK` confirms only that the shell wrote the capture file.
 It does not authorize a commit.
 
-Call `commit_context` with `refresh: true` after you switch branches, change signing settings, or change commit instructions.
-
-In `full_codemode`, call both tools from one `execute` script:
-
-```js
-const text = await tools.commit_context({ workdir: "my-repo" });
-if (!text.includes("Run this shell command")) return text;
-const command = text.split("\n").slice(1).join("\n");
-const result = await tools.shell({ command, workdir: "my-repo" });
-return result.output;
-```
-
-If `commit_context` returns status or baseline guidance without a command, the script returns that text.
-Otherwise, the returned `result.output` text includes the `Frozen commit baseline` report.
+Ask your agent to refresh the baseline (`commit_context` with `refresh: true`) after you switch branches, change signing settings, or change commit instructions.
 
 ## Formatting rules
 
@@ -112,17 +97,3 @@ Hold the lock while the sensor list changes.
 ```
 
 `git commit --help` and `git commit -h` do not need a baseline.
-
-## Development
-
-Use Bun 1.4 or newer; the test suite runs tests concurrently.
-
-```sh
-bun install
-bun run check       # lint, format check, typecheck, and tests
-bun test            # unit tests and real OpenCode host tests
-bun run typecheck   # TypeScript type checking
-bun run build       # build dist/
-```
-
-Other scripts: `bun run lint` and `bun run format`.
