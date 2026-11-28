@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  fstatSync,
   readFileSync,
   readdirSync,
   writeFileSync,
@@ -11,7 +12,12 @@ import path from "node:path";
 import { Effect, Exit, Scope } from "effect";
 
 import { createTempRepo } from "../test/helpers.test-utils.js";
-import { createPending, importCapture } from "./capture.js";
+import {
+  createPending,
+  importCapture,
+  releasePending,
+  withCaptureArtifact,
+} from "./capture.js";
 import type { Pending } from "./capture.js";
 
 const { delimiter, join } = path;
@@ -72,6 +78,19 @@ const runCapture = (
       : ["bash", "-c", command],
     { cwd: workdir }
   );
+
+const isDescriptorClosedOrReused = (
+  fd: number,
+  original: { readonly dev: number; readonly ino: number }
+) => {
+  try {
+    const current = fstatSync(fd);
+
+    return current.dev !== original.dev || current.ino !== original.ino;
+  } catch {
+    return true;
+  }
+};
 
 describe("private context capture", () => {
   test("captures raw NUL-delimited history with portable framing", async () => {
@@ -309,6 +328,95 @@ describe("private context capture", () => {
       expect(() => importCapture(pending)).toThrow(
         "Invalid private capture artifact"
       );
+    });
+  });
+
+  test("releases directory and descriptor on pre-handoff failure before parent closes", async () => {
+    const parentScope = await Effect.runPromise(Scope.make());
+    let observedDirectory = "";
+    let observedFd = -1;
+    let originalIdentity = { dev: -1, ino: -1 };
+
+    try {
+      const exit = await Effect.runPromiseExit(
+        withCaptureArtifact(parentScope, (artifact) => {
+          observedDirectory = artifact.directory;
+          observedFd = artifact.fd;
+          const stat = fstatSync(artifact.fd);
+
+          originalIdentity = { dev: stat.dev, ino: stat.ino };
+
+          return Effect.fail(new Error("Simulated pre-handoff failure"));
+        })
+      );
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(observedDirectory.length).toBeGreaterThan(0);
+      expect(existsSync(observedDirectory)).toBe(false);
+      expect(isDescriptorClosedOrReused(observedFd, originalIdentity)).toBe(
+        true
+      );
+    } finally {
+      await Effect.runPromise(Scope.close(parentScope, Exit.void));
+    }
+  });
+
+  test("releases directory and descriptor on early child close before parent closes", async () => {
+    const cleanup: (() => void)[] = [];
+    const parentScope = await Effect.runPromise(Scope.make());
+
+    try {
+      const directory = createTempRepo(cleanup);
+
+      const pending = await Effect.runPromise(
+        createPending(parentScope, "scope", "session", "build", 0, directory)
+      );
+
+      expect(existsSync(pending.directory)).toBe(true);
+      expect(fstatSync(pending.fd).isFile()).toBe(true);
+      await Effect.runPromise(releasePending(pending));
+      expect(existsSync(pending.directory)).toBe(false);
+      expect(isDescriptorClosedOrReused(pending.fd, pending.identity)).toBe(
+        true
+      );
+    } finally {
+      try {
+        await Effect.runPromise(Scope.close(parentScope, Exit.void));
+      } finally {
+        for (const close of cleanup.toReversed()) {
+          close();
+        }
+      }
+    }
+  });
+
+  test("decodes signingkey base64 unconditionally across unset and error states", async () => {
+    await withPending((pending) => {
+      expect(runCapture(pending.command, pending.workdir).exitCode).toBe(0);
+      const original = readFileSync(pending.artifactPath, "utf-8");
+      const lines = original.split("\n");
+
+      expect(lines).toHaveLength(15);
+
+      const writeSigningKey = (state: string, payload: string) => {
+        const next = [...lines];
+
+        next[11] = state;
+        next[12] = payload;
+        writeFileSync(pending.artifactPath, next.join("\n"));
+      };
+
+      writeSigningKey("unset", "");
+      expect(importCapture(pending).signingkey).toBeNull();
+
+      writeSigningKey("error", "");
+      expect(importCapture(pending).signingkey).toBe("error");
+
+      writeSigningKey("unset", "not!base64");
+      expect(() => importCapture(pending)).toThrow("Invalid capture framing");
+
+      writeSigningKey("error", "not!base64");
+      expect(() => importCapture(pending)).toThrow("Invalid capture framing");
     });
   });
 });

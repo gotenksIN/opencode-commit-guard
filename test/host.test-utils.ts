@@ -118,7 +118,7 @@ export const createHost = async (input: HostOptions) => {
   const scope = await Effect.runPromise(Scope.make());
   const gitConfig = path.join(directory, "gitconfig");
   let closed = false;
-  let failStorage = false;
+  let storageFailure: ((key: string) => boolean) | undefined;
   const denied = new Set<string>();
 
   writeFileSync(gitConfig, "");
@@ -198,7 +198,7 @@ export const createHost = async (input: HostOptions) => {
               return {
                 ...kv,
                 set: (key, value) =>
-                  failStorage && key.includes("snap/")
+                  storageFailure?.(key) === true
                     ? Effect.die(new Error("Storage unavailable"))
                     : kv.set(key, value),
               };
@@ -363,18 +363,40 @@ export const createHost = async (input: HostOptions) => {
       );
     };
 
+    const definitions = async (direct?: readonly string[]) =>
+      await run(
+        Effect.gen(function* readDefinitions() {
+          const tools = yield* Tool.Service;
+
+          const snapshot = yield* tools.snapshot(undefined, {
+            services:
+              overrides === undefined
+                ? undefined
+                : yield* CodeModeTool.services,
+            tools:
+              direct === undefined ? undefined : { direct: new Set(direct) },
+          });
+
+          return snapshot.definitions;
+        })
+      );
+
     return {
       session: session.id,
       close,
       execute,
+      definitions,
       unload: async () => {
         if (pluginScope !== undefined) {
           await Effect.runPromise(Scope.close(pluginScope, Exit.void));
         }
       },
       reload: load,
-      failStorage: () => {
-        failStorage = true;
+      failStorage: (predicate?: (key: string) => boolean) => {
+        storageFailure = predicate ?? ((key) => key.includes("snap/"));
+      },
+      clearStorageFailure: () => {
+        storageFailure = undefined;
       },
       deny: (action: string) => {
         denied.add(action);

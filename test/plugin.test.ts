@@ -1355,4 +1355,110 @@ describe("configuration", () => {
     }),
     timeout
   );
+
+  test(
+    "publishes a closed JSON Schema for commit_context in the host tool catalog",
+    scenario(async ({ repo, host: start }) => {
+      const directory = repo();
+      const host = await start({ directory });
+      const definitions = await host.definitions(["commit_context"]);
+      const tool = definitions.find((item) => item.name === "commit_context");
+
+      expect(tool).toBeDefined();
+      expect(tool?.inputSchema.type).toBe("object");
+      expect(tool?.inputSchema.additionalProperties).toBe(false);
+      expect(tool?.inputSchema.required).toBeUndefined();
+      expect(isRecord(tool?.inputSchema.properties)).toBe(true);
+
+      const properties = isRecord(tool?.inputSchema.properties)
+        ? tool.inputSchema.properties
+        : {};
+
+      expect(Object.keys(properties).toSorted()).toEqual([
+        "directory",
+        "refresh",
+        "workdir",
+      ]);
+      expect(properties).toEqual({
+        refresh: { type: "boolean" },
+        workdir: {
+          type: "string",
+          description:
+            "Working directory of the Git repository relative to the session directory or absolute.",
+        },
+        directory: {
+          type: "string",
+          description:
+            "Path to the Git repository checkout (alias for workdir).",
+        },
+      });
+    })
+  );
+
+  test(
+    "isolates per-attempt storage defects during unload and releases all pending artifacts",
+    scenario(async ({ repo, temp, host: start }) => {
+      const repoA = repo();
+      const repoB = repo();
+      const database = join(temp("commit-guard-unload-db-"), "opencode.db");
+      const host = await start({ directory: repoA, database });
+      const commandA = commandOf(await context(host, { workdir: repoA }));
+      const commandB = commandOf(await context(host, { workdir: repoB }));
+      const artifactA = artifactOf(commandA);
+      const artifactB = artifactOf(commandB);
+
+      expect(existsSync(artifactA)).toBe(true);
+      expect(existsSync(artifactB)).toBe(true);
+
+      const held = await holdShell(host, commandA);
+      const running = shell(host, commandA, repoA);
+      const failedStateWrites: string[] = [];
+      const succeededStateWrites: string[] = [];
+      const counterWrites: string[] = [];
+
+      try {
+        await held.reached;
+
+        host.failStorage((key) => {
+          if (key.includes("counter/")) {
+            counterWrites.push(key);
+          }
+
+          if (key.includes("state/")) {
+            if (failedStateWrites.length === 0) {
+              failedStateWrites.push(key);
+
+              return true;
+            }
+
+            succeededStateWrites.push(key);
+          }
+
+          return false;
+        });
+
+        await host.unload();
+        expect(failedStateWrites).toHaveLength(1);
+        expect(succeededStateWrites).toHaveLength(1);
+        expect(new Set(counterWrites).size).toBe(2);
+        expect(existsSync(artifactA)).toBe(false);
+        expect(existsSync(artifactB)).toBe(false);
+      } finally {
+        held.release();
+        await running.catch(() => null);
+      }
+
+      host.clearStorageFailure();
+      await host.reload();
+
+      const retryB = await context(host, { workdir: repoB });
+
+      expect(retryB).toContain(
+        "The previous capture failed: plugin unloaded before publication."
+      );
+
+      await capture(host, repoA, { workdir: repoA });
+      await shell(host, 'git commit -s -m "core: After unload"', repoA);
+    })
+  );
 });
