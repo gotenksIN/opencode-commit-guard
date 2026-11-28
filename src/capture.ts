@@ -17,7 +17,16 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
 import type { Plugin } from "@opencode/plugin/effect";
-import { Effect, Exit, Scope, Semaphore } from "effect";
+import {
+  Duration,
+  Effect,
+  Exit,
+  Result,
+  Schema,
+  Scope,
+  Semaphore,
+} from "effect";
+import { Base64 } from "effect/encoding";
 
 import { isJSONString, isRecord } from "./types.js";
 import type { CommitGuardConfig, JsonValue } from "./types.js";
@@ -28,7 +37,7 @@ const version = 1;
 
 const maxBytes = 262_144;
 
-export const captureTimeout = 20_000;
+export const captureTimeout = Duration.toMillis(Duration.seconds(20));
 
 const policy = "commit-guard-context-v1";
 
@@ -47,6 +56,15 @@ export interface Baseline {
   readonly gpgsign: "true" | "false" | "unset" | "error";
   readonly signingkey: string | null;
 }
+
+const taggedError = Schema.TaggedError;
+
+export class CaptureArtifactError extends taggedError<CaptureArtifactError>()(
+  "CaptureArtifactError",
+  {
+    message: Schema.String,
+  }
+) {}
 
 export interface CaptureArtifact {
   readonly directory: string;
@@ -285,13 +303,15 @@ export const recordState = (
   storageLock.withPermits(1)(
     Effect.gen(function* storeState() {
       if ((yield* counter(ctx, attempt.scope)) !== attempt.counter) {
-        return;
+        return false;
       }
 
       yield* ctx.storage.set(`state/${attempt.scope}`, {
         state,
         reason: reason.slice(0, 256),
       });
+
+      return true;
     })
   );
 
@@ -318,30 +338,23 @@ export const captureStatus = (ctx: Context, scope: string) =>
     return "";
   });
 
-const validBaseline = (
-  value: JsonValue | undefined
-): value is Baseline & Record<string, JsonValue> => {
-  if (!isRecord(value)) {
-    return false;
-  }
+const HeadHashSchema = Schema.String.check(
+  Schema.isPattern(/^[0-9a-f]{40,64}$/u)
+);
 
-  return (
-    ["directory", "workdir", "gitDir", "commonDir"].every((key) =>
-      isJSONString(value[key])
-    ) &&
-    (value.branch === null || isJSONString(value.branch)) &&
-    (value.head === null ||
-      (isJSONString(value.head) && /^[0-9a-f]{40,64}$/u.test(value.head))) &&
-    Array.isArray(value.messages) &&
-    value.messages.length <= 10 &&
-    value.messages.every((message: JsonValue) => isJSONString(message)) &&
-    isJSONString(value.gpgsign) &&
-    ["true", "false", "unset", "error"].includes(value.gpgsign) &&
-    (value.signingkey === null ||
-      value.signingkey === "error" ||
-      isJSONString(value.signingkey))
-  );
-};
+const BaselineSchema = Schema.Struct({
+  directory: Schema.String,
+  workdir: Schema.String,
+  gitDir: Schema.String,
+  commonDir: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  head: Schema.NullOr(HeadHashSchema),
+  messages: Schema.Array(Schema.String).check(Schema.isMaxLength(10)),
+  gpgsign: Schema.Literals(["true", "false", "unset", "error"]),
+  signingkey: Schema.NullOr(Schema.String),
+});
+
+const validBaseline = Schema.is(BaselineSchema);
 
 const scanStoragePrefix = (
   ctx: Context,
@@ -542,13 +555,13 @@ try {
   $lines.Add('END')
   $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "\`n") + "\`n")
   if ($bytes.Length -gt ${maxBytes} -or $clock.ElapsedMilliseconds -ge ${watchdogMs}) { throw 'Capture exceeds limits' }
-  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(path).toString("base64")}'))
+  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Base64.encode(path)}'))
   $file = [IO.FileStream]::new($path, [IO.FileMode]::Truncate, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
   try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
   [Console]::Write("RECEIPT_OK\`n")
 } catch { exit 1 }`;
 
-  return `pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
+  return `pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Base64.encode(Buffer.from(script, "utf16le"))}`;
 };
 
 const acquireCaptureArtifact = Effect.fnUntraced(function* acquireArtifact() {
@@ -556,7 +569,9 @@ const acquireCaptureArtifact = Effect.fnUntraced(function* acquireArtifact() {
     Effect.try({
       try: () => mkdtempSync(join(tmpdir(), "commit-context-")),
       catch: () =>
-        new Error("[commit-guard] Failed to create private capture directory."),
+        new CaptureArtifactError({
+          message: "[commit-guard] Failed to create private capture directory.",
+        }),
     }),
     (dir) =>
       Effect.sync(() => {
@@ -564,29 +579,38 @@ const acquireCaptureArtifact = Effect.fnUntraced(function* acquireArtifact() {
       }).pipe(Effect.catchCause(() => Effect.void))
   );
 
-  const artifactPath = join(directory, randomUUID());
-
-  const fd = yield* Effect.acquireRelease(
+  const file = yield* Effect.acquireRelease(
     Effect.try({
-      try: () =>
-        openSync(
+      try: () => {
+        const artifactPath = join(directory, randomUUID());
+
+        const fd = openSync(
           artifactPath,
           constants.O_CREAT |
             constants.O_EXCL |
             constants.O_NOFOLLOW |
             constants.O_RDWR,
           0o600
-        ),
+        );
+
+        return { artifactPath, fd };
+      },
       catch: () =>
-        new Error("[commit-guard] Failed to open private capture artifact."),
+        new CaptureArtifactError({
+          message: "[commit-guard] Failed to open private capture artifact.",
+        }),
     }),
-    (descriptor) =>
+    (resource) =>
       Effect.sync(() => {
-        closeSync(descriptor);
+        closeSync(resource.fd);
       }).pipe(Effect.catchCause(() => Effect.void))
   );
 
-  return { directory, artifactPath, fd } satisfies CaptureArtifact;
+  return {
+    directory,
+    artifactPath: file.artifactPath,
+    fd: file.fd,
+  } satisfies CaptureArtifact;
 });
 
 export const withCaptureArtifact = <A, E, R>(
@@ -598,6 +622,15 @@ export const withCaptureArtifact = <A, E, R>(
 ) =>
   Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* allocate() {
+      if (parentScope.state._tag === "Closed") {
+        return yield* Effect.fail(
+          new CaptureArtifactError({
+            message:
+              "[commit-guard] Plugin unloaded before capture artifact acquisition.",
+          })
+        );
+      }
+
       const resourceScope = yield* Scope.fork(parentScope);
 
       return yield* Effect.gen(function* build() {
@@ -638,9 +671,10 @@ export const createPending = Effect.fnUntraced(function* createPendingAttempt(
       const stat = yield* Effect.try({
         try: () => fstatSync(artifact.fd),
         catch: () =>
-          new Error(
-            "[commit-guard] Failed to inspect private capture artifact."
-          ),
+          new CaptureArtifactError({
+            message:
+              "[commit-guard] Failed to inspect private capture artifact.",
+          }),
       });
 
       const command = yield* Effect.try({
@@ -651,7 +685,9 @@ export const createPending = Effect.fnUntraced(function* createPendingAttempt(
             resolvedPlatform
           ),
         catch: () =>
-          new Error("[commit-guard] Failed to construct capture command."),
+          new CaptureArtifactError({
+            message: "[commit-guard] Failed to construct capture command.",
+          }),
       });
 
       const attempt: Pending = {
@@ -686,7 +722,12 @@ const decode = (line: string) => {
     throw new Error("Invalid capture framing");
   }
 
-  return Buffer.from(line, "base64").toString("utf-8");
+  const bytes = Result.getOrThrowWith(
+    Base64.decode(line),
+    () => new Error("Invalid capture framing")
+  );
+
+  return Buffer.from(bytes).toString("utf-8");
 };
 
 const readCaptureArtifact = (
@@ -738,8 +779,10 @@ const readCaptureArtifact = (
 };
 
 const decodeConfigField = (state: string, field: string) => {
+  const value = decode(field).trim();
+
   if (state === "set") {
-    return decode(field).trim();
+    return value;
   }
 
   return state === "unset" ? null : "error";
@@ -822,11 +865,15 @@ export const publish = (
   pending: Pending,
   generation: string,
   baseline: Baseline,
-  now: number
+  now: number,
+  canPublish?: () => boolean
 ) =>
   storageLock.withPermits(1)(
     Effect.gen(function* writeBaseline() {
-      if ((yield* counter(ctx, pending.scope)) !== pending.counter) {
+      if (
+        (yield* counter(ctx, pending.scope)) !== pending.counter ||
+        canPublish?.() === false
+      ) {
         return false;
       }
 

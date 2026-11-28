@@ -1,3 +1,6 @@
+import { Result } from "effect";
+import { Base64 } from "effect/encoding";
+
 import type { GitCommitInvocation, ShellMode, ShellToken } from "./types.js";
 
 const gitGlobalOptionsWithArg = new Set([
@@ -2213,7 +2216,15 @@ const decodePwshEncodedCommand = (encoded: string) => {
     );
   }
 
-  const bytes = Buffer.from(encoded, "base64");
+  const decoded = Base64.decode(encoded);
+
+  if (Result.isFailure(decoded)) {
+    throw inspectionError(
+      "Cannot decode invalid pwsh -EncodedCommand base64 payload."
+    );
+  }
+
+  const bytes = Buffer.from(decoded.success);
 
   if (bytes.length % 2 !== 0) {
     throw inspectionError(

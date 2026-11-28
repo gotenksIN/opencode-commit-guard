@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import { Plugin, Tool } from "@opencode/plugin/effect";
-import { Cause, Clock, Effect, Exit, Scope } from "effect";
+import { Cause, Clock, Effect, Exit, Schema, Scope } from "effect";
 
 import {
   captureStatus,
@@ -48,13 +48,47 @@ interface GuardState {
   activationScope: Scope.Scope;
   config: CommitGuardConfig;
   generation: string;
-  unloaded: boolean;
   pending: Map<string, Pending>;
   recentExpired: Set<string>;
   preparing: Set<string>;
   lastSessionWorkdir: Map<string, string>;
   failures: Map<string, string>;
 }
+
+const isScopeClosed = (scope: Scope.Scope) => scope.state._tag === "Closed";
+
+const taggedError = Schema.TaggedError;
+
+const GuardErrorReason = Schema.Literals([
+  "expired",
+  "modified",
+  "claim-mismatch",
+  "ambiguous-target",
+  "missing-baseline",
+  "signing-config",
+  "invalid-input",
+  "commit-validation",
+]);
+
+class GuardError extends taggedError<GuardError>()("GuardError", {
+  reason: GuardErrorReason,
+  message: Schema.String,
+}) {}
+
+const CommitContextInput = Schema.Struct({
+  refresh: Schema.optionalKey(Schema.Boolean),
+  workdir: Schema.optionalKey(
+    Schema.String.annotate({
+      description:
+        "Working directory of the Git repository relative to the session directory or absolute.",
+    })
+  ),
+  directory: Schema.optionalKey(
+    Schema.String.annotate({
+      description: "Path to the Git repository checkout (alias for workdir).",
+    })
+  ),
+});
 
 const publicationGuidance =
   'Commit after the shell result reports "Frozen commit baseline"; otherwise call commit_context again with the same workdir before committing.';
@@ -76,7 +110,6 @@ const toToolError = (cause: unknown) => {
           current instanceof Error
             ? current.message
             : "[commit-guard] Git commit validation failed.",
-        error: current,
       });
 };
 
@@ -141,14 +174,20 @@ const rememberExpired = (state: GuardState, command: string) => {
 };
 
 const expiredCaptureError = () =>
-  new Error(
-    "[commit-guard] This commit_context capture command expired after 20 seconds before it was claimed. Call commit_context right before committing and run the returned command immediately, unchanged, in the foreground."
-  );
+  new GuardError({
+    reason: "expired",
+    message:
+      "[commit-guard] This commit_context capture command expired after 20 seconds before it was claimed. Call commit_context right before committing and run the returned command immediately, unchanged, in the foreground.",
+  });
 
 const sweep = Effect.fnUntraced(function* sweepPending(state: GuardState) {
   const now = yield* state.clock.currentTimeMillis;
 
   for (const attempt of [...state.pending.values()].slice(0, 32)) {
+    if (state.pending.get(attempt.scope) !== attempt) {
+      continue;
+    }
+
     state.pending.delete(attempt.scope);
 
     if (attempt.claimed === undefined && now >= attempt.expires) {
@@ -173,9 +212,11 @@ const resolveCanonicalWorkdir = (
         : sessionDirectory
     );
   } catch {
-    throw new Error(
-      "[commit-guard] Cannot access the shell workdir. Supply an existing checkout directory and call commit_context there."
-    );
+    throw new GuardError({
+      reason: "ambiguous-target",
+      message:
+        "[commit-guard] Cannot access the shell workdir. Supply an existing checkout directory and call commit_context there.",
+    });
   }
 };
 
@@ -185,20 +226,28 @@ const validateFields = (
   booleans: readonly string[]
 ) => {
   if (!isRecord(input)) {
-    throw new Error(
-      "[commit-guard] Cannot inspect non-object tool input. Supply literal command and workdir fields."
-    );
+    throw new GuardError({
+      reason: "invalid-input",
+      message:
+        "[commit-guard] Cannot inspect non-object tool input. Supply literal command and workdir fields.",
+    });
   }
 
   for (const field of fields) {
     if (input[field] !== undefined && !isJSONString(input[field])) {
-      throw new Error(`[commit-guard] Invalid ${field}; expected a string.`);
+      throw new GuardError({
+        reason: "invalid-input",
+        message: `[commit-guard] Invalid ${field}; expected a string.`,
+      });
     }
   }
 
   for (const field of booleans) {
     if (input[field] !== undefined && !isJSONBoolean(input[field])) {
-      throw new Error(`[commit-guard] Invalid ${field}; expected a boolean.`);
+      throw new GuardError({
+        reason: "invalid-input",
+        message: `[commit-guard] Invalid ${field}; expected a boolean.`,
+      });
     }
   }
 
@@ -255,23 +304,29 @@ const prepareCapture = Effect.fnUntraced(function* prepare(
     }
   }
 
-  if (state.unloaded) {
+  if (isScopeClosed(state.activationScope)) {
     return yield* Effect.fail(
-      new Error("[commit-guard] Plugin unloaded before capture preparation.")
+      new GuardError({
+        reason: "claim-mismatch",
+        message: "[commit-guard] Plugin unloaded before capture preparation.",
+      })
     );
   }
 
   const count = yield* invalidate(ctx, scope);
 
-  const attempt = yield* Effect.uninterruptibleMask(() =>
-    Effect.gen(function* handoff() {
-      if (state.unloaded) {
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* handoffAndFinish() {
+      if (isScopeClosed(state.activationScope)) {
         return yield* Effect.fail(
-          new Error("[commit-guard] Plugin unloaded before capture handoff.")
+          new GuardError({
+            reason: "claim-mismatch",
+            message: "[commit-guard] Plugin unloaded before capture handoff.",
+          })
         );
       }
 
-      const created = yield* createPending(
+      const attempt = yield* createPending(
         state.activationScope,
         scope,
         toolContext.sessionID,
@@ -283,135 +338,150 @@ const prepareCapture = Effect.fnUntraced(function* prepare(
         now
       );
 
-      pending.set(scope, created);
+      pending.set(scope, attempt);
 
-      return created;
-    })
-  );
+      return yield* restore(
+        Effect.gen(function* finishPrepare() {
+          const status =
+            state.failures.get(scope) ?? (yield* captureStatus(ctx, scope));
 
-  return yield* Effect.gen(function* finishPrepare() {
-    const status =
-      state.failures.get(scope) ?? (yield* captureStatus(ctx, scope));
+          const recorded = yield* recordState(ctx, attempt, "prepared");
 
-    yield* recordState(ctx, attempt, "prepared");
+          if (
+            !recorded ||
+            isScopeClosed(state.activationScope) ||
+            isScopeClosed(attempt.resourceScope) ||
+            pending.get(scope) !== attempt
+          ) {
+            return yield* Effect.fail(
+              new GuardError({
+                reason: "claim-mismatch",
+                message:
+                  "[commit-guard] Capture preparation was superseded before completion. Call commit_context again.",
+              })
+            );
+          }
 
-    if (state.unloaded || pending.get(scope) !== attempt) {
-      return yield* Effect.fail(
-        new Error(
-          "[commit-guard] Capture preparation was superseded before completion. Call commit_context again."
+          return { content: captureInstructions(attempt, status) };
+        })
+      ).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit)
+            ? Effect.gen(function* rollbackPrepared() {
+                if (pending.get(scope) === attempt) {
+                  pending.delete(scope);
+                }
+
+                yield* invalidateOwned(ctx, attempt).pipe(
+                  Effect.catchCause(() => Effect.void)
+                );
+              }).pipe(
+                Effect.ensuring(
+                  Scope.close(attempt.resourceScope, exit).pipe(
+                    Effect.catchCause(() => Effect.void)
+                  )
+                )
+              )
+            : Effect.void
         )
       );
-    }
-
-    return { content: captureInstructions(attempt, status) };
-  }).pipe(
-    Effect.onExit((exit) =>
-      Exit.isFailure(exit)
-        ? Effect.gen(function* rollbackPrepared() {
-            if (pending.get(scope) === attempt) {
-              pending.delete(scope);
-            }
-
-            yield* invalidateOwned(ctx, attempt).pipe(
-              Effect.catchCause(() => Effect.void)
-            );
-          }).pipe(
-            Effect.ensuring(
-              Scope.close(attempt.resourceScope, exit).pipe(
-                Effect.catchCause(() => Effect.void)
-              )
-            )
-          )
-        : Effect.void
-    )
+    })
   );
 });
 
-const runCommitContext = (
+const runCommitContext = Effect.fnUntraced(function* context(
   state: GuardState,
   input: BeforeEvent["input"],
   toolContext: Tool.Context
-) =>
-  Effect.gen(function* context() {
-    yield* sweep(state);
-    const { ctx } = state;
+) {
+  yield* sweep(state);
+  const { ctx } = state;
 
-    if (ctx.location.workspaceID !== undefined) {
-      return {
-        content: "Commit context capture is unavailable for remote workspaces.",
-      };
+  if (ctx.location.workspaceID !== undefined) {
+    return {
+      content: "Commit context capture is unavailable for remote workspaces.",
+    };
+  }
+
+  const request = yield* Effect.try({
+    try: () => validateFields(input, ["workdir", "directory"], ["refresh"]),
+    catch: (error) =>
+      error instanceof GuardError
+        ? error
+        : new GuardError({
+            reason: "invalid-input",
+            message:
+              error instanceof Error
+                ? error.message
+                : "[commit-guard] Invalid tool input.",
+          }),
+  });
+
+  const session = yield* ctx.session.get({
+    sessionID: toolContext.sessionID,
+  });
+
+  if (session.location.workspaceID !== ctx.location.workspaceID) {
+    return {
+      content: "Commit context capture is unavailable for remote workspaces.",
+    };
+  }
+
+  const requestedDir = isJSONString(request.workdir)
+    ? request.workdir
+    : request.directory;
+
+  const explicitDir = isJSONString(requestedDir) ? requestedDir : undefined;
+
+  const sessionDirectory = session.location.directory ?? ctx.location.directory;
+
+  let target = resolveTargetWorkdir(sessionDirectory, explicitDir);
+
+  if (target.workdir === undefined && explicitDir === undefined) {
+    const remembered = state.lastSessionWorkdir.get(toolContext.sessionID);
+
+    if (
+      remembered !== undefined &&
+      existsSync(remembered) &&
+      findGitRoot(remembered) !== undefined
+    ) {
+      target = { workdir: remembered };
     }
+  }
 
-    const request = yield* Effect.try(() =>
-      validateFields(input, ["workdir", "directory"], ["refresh"])
-    );
+  if (target.error !== undefined || target.workdir === undefined) {
+    return {
+      content: target.error ?? "Could not determine target Git repository.",
+    };
+  }
 
-    const session = yield* ctx.session.get({
-      sessionID: toolContext.sessionID,
-    });
+  const { workdir } = target;
+  state.lastSessionWorkdir.set(toolContext.sessionID, workdir);
+  const scope = scopeFor(ctx, toolContext.sessionID, state.config, workdir);
 
-    if (session.location.workspaceID !== ctx.location.workspaceID) {
-      return {
-        content: "Commit context capture is unavailable for remote workspaces.",
-      };
-    }
+  if (state.preparing.has(scope)) {
+    return {
+      content:
+        "A commit context capture is preparing for this session and checkout. Wait for its command, then follow its instructions.",
+    };
+  }
 
-    const requestedDir = isJSONString(request.workdir)
-      ? request.workdir
-      : request.directory;
+  state.preparing.add(scope);
 
-    const explicitDir = isJSONString(requestedDir) ? requestedDir : undefined;
-
-    const sessionDirectory =
-      session.location.directory ?? ctx.location.directory;
-
-    let target = resolveTargetWorkdir(sessionDirectory, explicitDir);
-
-    if (target.workdir === undefined && explicitDir === undefined) {
-      const remembered = state.lastSessionWorkdir.get(toolContext.sessionID);
-
-      if (
-        remembered !== undefined &&
-        existsSync(remembered) &&
-        findGitRoot(remembered) !== undefined
-      ) {
-        target = { workdir: remembered };
-      }
-    }
-
-    if (target.error !== undefined || target.workdir === undefined) {
-      return {
-        content: target.error ?? "Could not determine target Git repository.",
-      };
-    }
-
-    const { workdir } = target;
-    state.lastSessionWorkdir.set(toolContext.sessionID, workdir);
-    const scope = scopeFor(ctx, toolContext.sessionID, state.config, workdir);
-
-    if (state.preparing.has(scope)) {
-      return {
-        content:
-          "A commit context capture is preparing for this session and checkout. Wait for its command, then follow its instructions.",
-      };
-    }
-
-    state.preparing.add(scope);
-
-    return yield* prepareCapture(
-      state,
-      toolContext,
-      request,
-      workdir,
-      scope
-    ).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          state.preparing.delete(scope);
-        })
-      )
-    );
-  }).pipe(Effect.mapError(toToolError));
+  return yield* prepareCapture(
+    state,
+    toolContext,
+    request,
+    workdir,
+    scope
+  ).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        state.preparing.delete(scope);
+      })
+    )
+  );
+}, Effect.mapError(toToolError));
 
 const claimMismatchReason = (
   event: BeforeEvent,
@@ -478,11 +548,17 @@ const claimCapture = Effect.fnUntraced(function* claim(
 
   const nowAfterSession = yield* state.clock.currentTimeMillis;
 
-  if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
+  if (
+    isScopeClosed(state.activationScope) ||
+    isScopeClosed(attempt.resourceScope) ||
+    state.pending.get(attempt.scope) !== attempt
+  ) {
     yield* Effect.fail(
-      new Error(
-        "[commit-guard] Capture is no longer active. Call commit_context with refresh: true."
-      )
+      new GuardError({
+        reason: "claim-mismatch",
+        message:
+          "[commit-guard] Capture is no longer active. Call commit_context with refresh: true.",
+      })
     );
 
     return;
@@ -503,9 +579,10 @@ const claimCapture = Effect.fnUntraced(function* claim(
 
   if (reason !== null) {
     yield* Effect.fail(
-      new Error(
-        `[commit-guard] Capture must use its exact foreground shell command in the original session and workdir (${reason}). Call commit_context with refresh: true.`
-      )
+      new GuardError({
+        reason: "claim-mismatch",
+        message: `[commit-guard] Capture must use its exact foreground shell command in the original session and workdir (${reason}). Call commit_context with refresh: true.`,
+      })
     );
 
     return;
@@ -515,200 +592,248 @@ const claimCapture = Effect.fnUntraced(function* claim(
   yield* recordState(state.ctx, attempt, "claimed");
 });
 
-const verifyBaselineAndValidate = (
+const verifyBaselineAndValidate = Effect.fnUntraced(function* validate(
   state: GuardState,
   event: BeforeEvent,
   input: Record<string, JsonValue | undefined>,
   command: string,
   shellMode: ShellMode,
   invocations: readonly GitCommitInvocation[]
-) =>
-  Effect.gen(function* validate() {
-    const { ctx, config } = state;
+) {
+  const { ctx, config } = state;
 
-    if (ctx.location.workspaceID !== undefined) {
-      return yield* Effect.fail(
-        new Error(
-          "[commit-guard] Remote workspace commits cannot use local commit context. Capture from a verified local checkout."
-        )
-      );
-    }
-
-    const session = yield* ctx.session.get({ sessionID: event.sessionID });
-
-    if (
-      session.location.workspaceID !== ctx.location.workspaceID ||
-      invocations.some((invocation) => invocation.targetError !== undefined)
-    ) {
-      return yield* Effect.fail(
-        new Error(
-          "[commit-guard] Commit target is ambiguous. Use a direct git commit without -C, Git directory/configuration flags, environment overrides, or cd wrappers. Set shell workdir to the captured checkout and call commit_context there."
-        )
-      );
-    }
-
-    const sessionDirectory =
-      session.location.directory ?? ctx.location.directory;
-
-    const workdir = yield* Effect.try(() =>
-      resolveCanonicalWorkdir(sessionDirectory, input.workdir)
+  if (ctx.location.workspaceID !== undefined) {
+    return yield* Effect.fail(
+      new GuardError({
+        reason: "ambiguous-target",
+        message:
+          "[commit-guard] Remote workspace commits cannot use local commit context. Capture from a verified local checkout.",
+      })
     );
+  }
 
-    const root = findGitRoot(workdir);
+  const session = yield* ctx.session.get({ sessionID: event.sessionID });
 
-    const baseline = yield* load(
-      ctx,
-      scopeFor(ctx, event.sessionID, config, workdir)
+  if (
+    session.location.workspaceID !== ctx.location.workspaceID ||
+    invocations.some((invocation) => invocation.targetError !== undefined)
+  ) {
+    return yield* Effect.fail(
+      new GuardError({
+        reason: "ambiguous-target",
+        message:
+          "[commit-guard] Commit target is ambiguous. Use a direct git commit without -C, Git directory/configuration flags, environment overrides, or cd wrappers. Set shell workdir to the captured checkout and call commit_context there.",
+      })
     );
+  }
 
-    if (
-      baseline === undefined ||
-      root === undefined ||
-      baseline.directory !== root
-    ) {
-      const expected = root ?? workdir;
-      const hint = JSON.stringify(relative(sessionDirectory, expected) || ".");
+  const sessionDirectory = session.location.directory ?? ctx.location.directory;
 
-      return yield* Effect.fail(
-        new Error(
-          `[commit-guard] No published baseline for ${expected}. Call commit_context({ workdir: ${hint} }), then run the returned command immediately, unchanged, in the foreground with that workdir (do not run it in the background). Do not wrap it or chain another command onto it. ${publicationGuidance} RECEIPT_OK alone is insufficient.`
-        )
-      );
-    }
+  const workdir = yield* Effect.try({
+    try: () => resolveCanonicalWorkdir(sessionDirectory, input.workdir),
+    catch: (error) =>
+      error instanceof GuardError
+        ? error
+        : new GuardError({
+            reason: "ambiguous-target",
+            message:
+              "[commit-guard] Cannot access the shell workdir. Supply an existing checkout directory and call commit_context there.",
+          }),
+  });
 
-    if (baseline.gpgsign === "error" || baseline.signingkey === "error") {
-      return yield* Effect.fail(
-        new Error(
-          signingError(
-            baseline.gpgsign === "error" ? "commit.gpgsign" : "user.signingkey"
-          )
-        )
-      );
-    }
+  const root = findGitRoot(workdir);
 
-    yield* Effect.try(() => {
+  const baseline = yield* load(
+    ctx,
+    scopeFor(ctx, event.sessionID, config, workdir)
+  );
+
+  if (
+    baseline === undefined ||
+    root === undefined ||
+    baseline.directory !== root
+  ) {
+    const expected = root ?? workdir;
+    const hint = JSON.stringify(relative(sessionDirectory, expected) || ".");
+
+    return yield* Effect.fail(
+      new GuardError({
+        reason: "missing-baseline",
+        message: `[commit-guard] No published baseline for ${expected}. Call commit_context({ workdir: ${hint} }), then run the returned command immediately, unchanged, in the foreground with that workdir (do not run it in the background). Do not wrap it or chain another command onto it. ${publicationGuidance} RECEIPT_OK alone is insufficient.`,
+      })
+    );
+  }
+
+  if (baseline.gpgsign === "error" || baseline.signingkey === "error") {
+    return yield* Effect.fail(
+      new GuardError({
+        reason: "signing-config",
+        message: signingError(
+          baseline.gpgsign === "error" ? "commit.gpgsign" : "user.signingkey"
+        ),
+      })
+    );
+  }
+
+  yield* Effect.try({
+    try: () => {
       validateGitCommits(
         invocations,
         { ...config, enforceSignoff: baseline.gpgsign === "true" },
         command,
         shellMode
       );
-    });
-
-    return yield* Effect.void;
+    },
+    catch: (error) =>
+      new GuardError({
+        reason: "commit-validation",
+        message:
+          error instanceof Error
+            ? error.message
+            : "[commit-guard] Git commit validation failed.",
+      }),
   });
 
-const isPwshTool = (state: GuardState, event: BeforeEvent) =>
-  Effect.gen(function* detectPwsh() {
-    const description = event.info?.description;
+  return yield* Effect.void;
+});
 
-    if (isJSONString(description)) {
-      return /using pwsh\./iu.test(description);
-    }
+const isPwshTool = Effect.fnUntraced(function* detectPwsh(
+  state: GuardState,
+  event: BeforeEvent
+) {
+  const description = event.info?.description;
 
-    const tools = yield* state.ctx.tool
-      .list()
-      .pipe(Effect.orElseSucceed(() => []));
+  if (isJSONString(description)) {
+    return /using pwsh\./iu.test(description);
+  }
 
-    const shellTool =
-      tools.find((item) => item.id === event.tool) ??
-      tools.find((item) => item.id === "shell");
+  const tools = yield* state.ctx.tool
+    .list()
+    .pipe(Effect.orElseSucceed(() => []));
 
-    if (shellTool !== undefined && isJSONString(shellTool.description)) {
-      return /using pwsh\./iu.test(shellTool.description);
-    }
+  const shellTool =
+    tools.find((item) => item.id === event.tool) ??
+    tools.find((item) => item.id === "shell");
 
-    return process.platform === "win32";
+  if (shellTool !== undefined && isJSONString(shellTool.description)) {
+    return /using pwsh\./iu.test(shellTool.description);
+  }
+
+  return process.platform === "win32";
+});
+
+const handleBeforeExecute = Effect.fnUntraced(function* before(
+  state: GuardState,
+  event: BeforeEvent
+) {
+  yield* sweep(state);
+
+  if (event.tool !== "shell" && event.tool !== "bash") {
+    return;
+  }
+
+  const input = yield* Effect.try({
+    try: () => validateFields(event.input, ["workdir"], ["background"]),
+    catch: (error) =>
+      error instanceof GuardError
+        ? error
+        : new GuardError({
+            reason: "invalid-input",
+            message:
+              error instanceof Error
+                ? error.message
+                : "[commit-guard] Invalid tool input.",
+          }),
   });
 
-const handleBeforeExecute = (state: GuardState, event: BeforeEvent) =>
-  Effect.gen(function* before() {
-    yield* sweep(state);
-
-    if (event.tool !== "shell" && event.tool !== "bash") {
-      return;
-    }
-
-    const input = yield* Effect.try(() =>
-      validateFields(event.input, ["workdir"], ["background"])
+  if (!isJSONString(input.command)) {
+    yield* Effect.fail(
+      new GuardError({
+        reason: "invalid-input",
+        message:
+          "[commit-guard] Invalid command; expected a literal command string.",
+      })
     );
 
-    if (!isJSONString(input.command)) {
-      yield* Effect.fail(
-        new Error(
-          "[commit-guard] Invalid command; expected a literal command string."
-        )
-      );
+    return;
+  }
 
-      return;
-    }
+  const { command } = input;
 
-    const { command } = input;
+  const attempt = [...state.pending.values()].find(
+    (item) => item.command === command
+  );
 
-    const attempt = [...state.pending.values()].find(
-      (item) => item.command === command
+  if (attempt !== undefined) {
+    yield* claimCapture(state, event, input, attempt);
+
+    return;
+  }
+
+  const trimmed = command.trim();
+
+  const modified = [...state.pending.values()].find((item) => {
+    const encoded = /-EncodedCommand (?<payload>[A-Za-z0-9+/=]+)$/u.exec(
+      item.command
+    )?.groups?.payload;
+
+    return (
+      item.command.trim() === trimmed ||
+      command.includes(item.command) ||
+      command.includes(item.artifactPath) ||
+      (encoded !== undefined && command.includes(encoded))
+    );
+  });
+
+  if (modified !== undefined) {
+    yield* Effect.fail(
+      new GuardError({
+        reason: "modified",
+        message:
+          "[commit-guard] Capture command was modified, wrapped, or chained. Run the exact command returned by commit_context unchanged in the foreground, or call commit_context({ refresh: true }).",
+      })
     );
 
-    if (attempt !== undefined) {
-      yield* claimCapture(state, event, input, attempt);
+    return;
+  }
 
-      return;
-    }
+  if (
+    state.recentExpired.has(trimmed) ||
+    [...state.recentExpired].some((expired) => command.includes(expired))
+  ) {
+    yield* Effect.fail(expiredCaptureError());
 
-    const trimmed = command.trim();
+    return;
+  }
 
-    const modified = [...state.pending.values()].find((item) => {
-      const encoded = /-EncodedCommand (?<payload>[A-Za-z0-9+/=]+)$/u.exec(
-        item.command
-      )?.groups?.payload;
+  const shellMode = (yield* isPwshTool(state, event)) ? "pwsh" : "posix";
 
-      return (
-        item.command.trim() === trimmed ||
-        command.includes(item.command) ||
-        command.includes(item.artifactPath) ||
-        (encoded !== undefined && command.includes(encoded))
-      );
-    });
+  const invocations = yield* Effect.try({
+    try: () => extractGitCommits(command, { shell: shellMode }),
+    catch: (error) =>
+      new GuardError({
+        reason: "commit-validation",
+        message:
+          error instanceof Error
+            ? error.message
+            : "[commit-guard] Git commit validation failed.",
+      }),
+  });
 
-    if (modified !== undefined) {
-      yield* Effect.fail(
-        new Error(
-          "[commit-guard] Capture command was modified, wrapped, or chained. Run the exact command returned by commit_context unchanged in the foreground, or call commit_context({ refresh: true })."
-        )
-      );
-
-      return;
-    }
-
-    if (
-      state.recentExpired.has(trimmed) ||
-      [...state.recentExpired].some((expired) => command.includes(expired))
-    ) {
-      yield* Effect.fail(expiredCaptureError());
-
-      return;
-    }
-
-    const shellMode = (yield* isPwshTool(state, event)) ? "pwsh" : "posix";
-
-    const invocations = yield* Effect.try(() =>
-      extractGitCommits(command, { shell: shellMode })
+  if (
+    invocations.length > 0 &&
+    !invocations.every((invocation) => invocation.isHelp)
+  ) {
+    yield* verifyBaselineAndValidate(
+      state,
+      event,
+      input,
+      command,
+      shellMode,
+      invocations
     );
-
-    if (
-      invocations.length > 0 &&
-      !invocations.every((invocation) => invocation.isHelp)
-    ) {
-      yield* verifyBaselineAndValidate(
-        state,
-        event,
-        input,
-        command,
-        shellMode,
-        invocations
-      );
-    }
-  }).pipe(Effect.mapError(toToolError));
+  }
+}, Effect.mapError(toToolError));
 
 const allowedMetadataKeys = new Set(["status", "exit", "truncated", "timeout"]);
 
@@ -731,82 +856,95 @@ const isVerifiedShellMetadata = (
   (metadata.timeout === undefined || metadata.timeout === false) &&
   unexpectedMetadataKeys(metadata).length === 0;
 
-const publishCapturedAttempt = (
+const publishCapturedAttempt = Effect.fnUntraced(function* publishAttempt(
   state: GuardState,
   event: AfterEvent,
   attempt: Pending
-) =>
-  Effect.gen(function* publishAttempt() {
-    const { ctx } = state;
+) {
+  const { ctx } = state;
 
-    if (!isRecord(event.input) || event.input.command !== attempt.command) {
-      return "claimed capture command was modified before execution";
-    }
+  if (!isRecord(event.input) || event.input.command !== attempt.command) {
+    return "claimed capture command was modified before execution";
+  }
 
-    if (event.status !== "completed") {
-      return "shell result did not complete successfully";
-    }
+  if (event.status !== "completed") {
+    return "shell result did not complete successfully";
+  }
 
-    if ((yield* counter(ctx, attempt.scope)) !== attempt.counter) {
-      return "capture was superseded by a refresh";
-    }
+  if ((yield* counter(ctx, attempt.scope)) !== attempt.counter) {
+    return "capture was superseded by a refresh";
+  }
 
-    if (!isVerifiedShellMetadata(event.result.metadata)) {
-      const unexpected = isRecord(event.result.metadata)
-        ? unexpectedMetadataKeys(event.result.metadata)
-        : [];
+  if (!isVerifiedShellMetadata(event.result.metadata)) {
+    const unexpected = isRecord(event.result.metadata)
+      ? unexpectedMetadataKeys(event.result.metadata)
+      : [];
 
-      return unexpected.length > 0
-        ? `shell result lacks verified foreground completion metadata (unexpected keys: ${unexpected.join(", ")})`
-        : "shell result lacks verified foreground completion metadata";
-    }
+    return unexpected.length > 0
+      ? `shell result lacks verified foreground completion metadata (unexpected keys: ${unexpected.join(", ")})`
+      : "shell result lacks verified foreground completion metadata";
+  }
 
-    const session = yield* Effect.orElseSucceed(
-      ctx.session.get({ sessionID: event.sessionID }),
-      () => null
-    );
+  const session = yield* Effect.orElseSucceed(
+    ctx.session.get({ sessionID: event.sessionID }),
+    () => null
+  );
 
-    if (
-      session === null ||
-      session.location.workspaceID !== ctx.location.workspaceID
-    ) {
-      return "capture session or workspace no longer matches";
-    }
+  if (
+    session === null ||
+    session.location.workspaceID !== ctx.location.workspaceID
+  ) {
+    return "capture session or workspace no longer matches";
+  }
 
-    if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
-      return "capture was superseded by a refresh";
-    }
+  const isAttemptActive = () =>
+    !isScopeClosed(state.activationScope) &&
+    !isScopeClosed(attempt.resourceScope) &&
+    state.pending.get(attempt.scope) === attempt;
 
-    const baseline = yield* Effect.try(() => importCapture(attempt)).pipe(
-      Effect.orElseSucceed(() => null)
-    );
+  if (!isAttemptActive()) {
+    return "capture was superseded by a refresh";
+  }
 
-    if (
-      baseline === null ||
-      baseline.workdir !== attempt.workdir ||
-      ctx.location.workspaceID !== undefined
-    ) {
-      return "private artifact is invalid or incomplete (END required)";
-    }
+  const baseline = yield* Effect.try(() => importCapture(attempt)).pipe(
+    Effect.orElseSucceed(() => null)
+  );
 
-    if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
-      return "capture was superseded by a refresh";
-    }
+  if (
+    baseline === null ||
+    baseline.workdir !== attempt.workdir ||
+    ctx.location.workspaceID !== undefined
+  ) {
+    return "private artifact is invalid or incomplete (END required)";
+  }
 
-    const now = yield* state.clock.currentTimeMillis;
+  if (!isAttemptActive()) {
+    return "capture was superseded by a refresh";
+  }
 
-    if (
-      !(yield* publish(ctx, attempt, state.generation, baseline, now).pipe(
-        Effect.catchCause(() => Effect.succeed(false))
-      ))
-    ) {
-      return "capture storage failed or its counter changed";
-    }
+  const now = yield* state.clock.currentTimeMillis;
 
-    state.failures.delete(attempt.scope);
+  if (
+    !(yield* publish(
+      ctx,
+      attempt,
+      state.generation,
+      baseline,
+      now,
+      isAttemptActive
+    ).pipe(Effect.catchCause(() => Effect.succeed(false))))
+  ) {
+    return "capture storage failed or its counter changed";
+  }
 
-    return baseline;
-  });
+  if (!isAttemptActive()) {
+    return "capture was superseded by a refresh";
+  }
+
+  state.failures.delete(attempt.scope);
+
+  return baseline;
+});
 
 const appendCaptureNote = (result: Tool.Result, note: string) => {
   const content: readonly Tool.Content[] = isJSONString(result.content)
@@ -872,57 +1010,77 @@ const finalizeAttempt = Effect.fnUntraced(function* finalize(
   );
 });
 
-const handleAfterExecute = (state: GuardState, event: AfterEvent) =>
-  Effect.gen(function* after() {
-    const attempt = [...state.pending.values()].find(
-      (item) =>
-        item.claimed?.id === event.id &&
-        item.claimed?.messageID === event.messageID &&
-        item.sessionID === event.sessionID &&
-        item.agent === event.agent
+const handleAfterExecute = Effect.fnUntraced(function* after(
+  state: GuardState,
+  event: AfterEvent
+) {
+  const attempt = [...state.pending.values()].find(
+    (item) =>
+      item.claimed?.id === event.id &&
+      item.claimed?.messageID === event.messageID &&
+      item.sessionID === event.sessionID &&
+      item.agent === event.agent
+  );
+
+  if (attempt === undefined) {
+    return;
+  }
+
+  if (event.tool !== "shell") {
+    yield* finalizeAttempt(
+      state,
+      attempt,
+      "claimed capture tool was renamed away from shell"
     );
 
-    if (attempt === undefined) {
+    return;
+  }
+
+  let outcome: Baseline | string = "capture import or storage failed";
+
+  yield* Effect.gen(function* publishing() {
+    const published = yield* publishCapturedAttempt(state, event, attempt);
+
+    if (isJSONString(published)) {
+      outcome = published;
+
       return;
     }
 
-    if (event.tool !== "shell") {
-      yield* finalizeAttempt(
-        state,
-        attempt,
-        "claimed capture tool was renamed away from shell"
-      );
+    const recorded = yield* recordState(state.ctx, attempt, "published");
+
+    if (
+      !recorded ||
+      isScopeClosed(state.activationScope) ||
+      isScopeClosed(attempt.resourceScope) ||
+      state.pending.get(attempt.scope) !== attempt
+    ) {
+      outcome = "capture was superseded by a refresh";
 
       return;
     }
 
-    let outcome: Baseline | string = "capture import or storage failed";
+    state.pending.delete(attempt.scope);
+    outcome = published;
+  }).pipe(
+    Effect.onExit(() => finalizeAttempt(state, attempt, outcome)),
+    Effect.catchCause(() => Effect.void)
+  );
 
-    yield* Effect.gen(function* publishing() {
-      outcome = yield* publishCapturedAttempt(state, event, attempt);
+  const note = isJSONString(outcome)
+    ? `[commit-guard] This capture did not publish a usable baseline: ${outcome.slice(0, 256)}.\nRECEIPT_OK alone does not authorize a commit.\nCall commit_context with the same workdir for status and next steps.`
+    : baselineGuidance(outcome, state.config);
 
-      if (!isJSONString(outcome)) {
-        yield* recordState(state.ctx, attempt, "published");
-      }
-    }).pipe(
-      Effect.onExit(() => finalizeAttempt(state, attempt, outcome)),
-      Effect.catchCause(() => Effect.void)
-    );
-
-    const note = isJSONString(outcome)
-      ? `[commit-guard] This capture did not publish a usable baseline: ${outcome.slice(0, 256)}.\nRECEIPT_OK alone does not authorize a commit.\nCall commit_context with the same workdir for status and next steps.`
-      : baselineGuidance(outcome, state.config);
-
-    if (event.status === "error") {
-      event.error = new Tool.Error({
-        error: event.error.error,
-        metadata: event.error.metadata,
-        message: `${event.error.message}\n\n${note}`,
-      });
-    } else {
-      event.result = appendCaptureNote(event.result, note);
-    }
-  });
+  if (event.status === "error") {
+    event.error = new Tool.Error({
+      error: event.error.error,
+      metadata: event.error.metadata,
+      message: `${event.error.message}\n\n${note}`,
+    });
+  } else {
+    event.result = appendCaptureNote(event.result, note);
+  }
+});
 
 export const plugin = Plugin.define({
   id: "opencode-commit-guard",
@@ -938,7 +1096,6 @@ export const plugin = Plugin.define({
         activationScope,
         config,
         generation: randomUUID(),
-        unloaded: false,
         pending: new Map(),
         recentExpired: new Set(),
         preparing: new Set(),
@@ -948,7 +1105,6 @@ export const plugin = Plugin.define({
 
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* unload() {
-          state.unloaded = true;
           const remaining = [...state.pending.values()];
 
           state.pending.clear();
@@ -991,23 +1147,7 @@ Use literal message text and real body newlines.
 Example: git commit -m $'scope: Subject\n\nBody line one.\nBody line two.'
 Replace scope and follow the returned line-length and signoff rules.
 Add -s only when the returned policy or repository instructions require it.`,
-          input: {
-            type: "object",
-            properties: {
-              refresh: { type: "boolean" },
-              workdir: {
-                type: "string",
-                description:
-                  "Working directory of the Git repository relative to the session directory or absolute.",
-              },
-              directory: {
-                type: "string",
-                description:
-                  "Path to the Git repository checkout (alias for workdir).",
-              },
-            },
-            additionalProperties: false,
-          },
+          input: CommitContextInput,
           execute: (input, toolContext) =>
             runCommitContext(state, input, toolContext),
         });
