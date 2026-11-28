@@ -2,6 +2,12 @@
 
 All notable changes to `opencode-commit-guard` are documented in this file.
 
+## 1.3.0 (2026-11-28)
+
+- Manage each pending capture's temporary directory and private `0o600` file descriptor on a per-attempt `Scope.Closeable` forked from the plugin activation scope with two separate `Effect.acquireRelease` registrations, `Effect.uninterruptibleMask` + `onExit` handoff rollback, and isolated per-attempt unload cleanup while keeping cross-platform `node:fs` open and same-fd checks.
+- Adopt Effect 4.1 APIs across capture, shell, config, and plugin modules: `Base64` (`effect/encoding`) for UTF-8 artifact paths and UTF-16LE `pwsh` payloads (and unconditional `signingkey` base64 decoding across `unset` and `error` states), `Duration.seconds(20)` for `captureTimeout`, `Schema.Struct` (`Tool.ValueSchema`) for `commit_context`, `Schema.is` for baseline snapshot validation preserving original property order, `Schema.decodeUnknownResult` for `parseConfig` leaves, `Effect.fnUntraced` for internal Effect helpers, and `Schema.TaggedError` mapped to `Tool.Error` without attaching raw native or schema error objects.
+- Tighten `peerDependencies.effect` to `^4.1.0`, track `@types/bun` and `typescript` on `latest`, update `@opencode/core` and `@opencode/plugin` to `2.4.2`, add unit and host E2E tests for pre-handoff rollback, early child release, `signingkey` framing, closed `commit_context` catalog JSON Schema, and unload isolation under targeted KV failures, remove `CONTEXT.md`, and reconcile `AGENTS.md` and `README.md`.
+
 ## 1.2.0 (2026-11-27)
 
 - Target PowerShell 7 (`pwsh`) exclusively on Windows for context capture: generate uncompressed UTF-16LE `pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand` scripts, drop `powershell.exe`, `cmd.exe`, `gzip`, `Invoke-Expression`, and `taskkill.exe`, parameterize `watchdogSeconds`, and terminate child process trees with guarded `$p.Kill($true)`.
