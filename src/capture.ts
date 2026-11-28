@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
 import type { Plugin } from "@opencode/plugin/effect";
-import { Effect, Semaphore } from "effect";
+import { Effect, Exit, Scope, Semaphore } from "effect";
 
 import { isJSONString, isRecord } from "./types.js";
 import type { CommitGuardConfig, JsonValue } from "./types.js";
@@ -48,6 +48,12 @@ export interface Baseline {
   readonly signingkey: string | null;
 }
 
+export interface CaptureArtifact {
+  readonly directory: string;
+  readonly artifactPath: string;
+  readonly fd: number;
+}
+
 export interface Pending {
   readonly scope: string;
   readonly command: string;
@@ -60,8 +66,8 @@ export interface Pending {
   readonly counter: number;
   readonly agent: string;
   readonly sessionID: string;
+  readonly resourceScope: Scope.Closeable;
   claimed?: { messageID: string; id: string };
-  closed?: boolean;
 }
 
 const digest = (text: string) =>
@@ -545,62 +551,131 @@ try {
   return `pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
 };
 
-export const createPending = (
+const acquireCaptureArtifact = Effect.fnUntraced(function* acquireArtifact() {
+  const directory = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => mkdtempSync(join(tmpdir(), "commit-context-")),
+      catch: () =>
+        new Error("[commit-guard] Failed to create private capture directory."),
+    }),
+    (dir) =>
+      Effect.sync(() => {
+        rmSync(dir, { recursive: true, force: true });
+      }).pipe(Effect.catchCause(() => Effect.void))
+  );
+
+  const artifactPath = join(directory, randomUUID());
+
+  const fd = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () =>
+        openSync(
+          artifactPath,
+          constants.O_CREAT |
+            constants.O_EXCL |
+            constants.O_NOFOLLOW |
+            constants.O_RDWR,
+          0o600
+        ),
+      catch: () =>
+        new Error("[commit-guard] Failed to open private capture artifact."),
+    }),
+    (descriptor) =>
+      Effect.sync(() => {
+        closeSync(descriptor);
+      }).pipe(Effect.catchCause(() => Effect.void))
+  );
+
+  return { directory, artifactPath, fd } satisfies CaptureArtifact;
+});
+
+export const withCaptureArtifact = <A, E, R>(
+  parentScope: Scope.Scope,
+  use: (
+    artifact: CaptureArtifact,
+    resourceScope: Scope.Closeable
+  ) => Effect.Effect<A, E, R>
+) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* allocate() {
+      const resourceScope = yield* Scope.fork(parentScope);
+
+      return yield* Effect.gen(function* build() {
+        const artifact = yield* acquireCaptureArtifact().pipe(
+          Scope.provide(resourceScope)
+        );
+
+        return yield* restore(use(artifact, resourceScope));
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit)
+            ? Scope.close(resourceScope, exit).pipe(
+                Effect.catchCause(() => Effect.void)
+              )
+            : Effect.void
+        )
+      );
+    })
+  );
+
+export const createPending = Effect.fnUntraced(function* createPendingAttempt(
+  parentScope: Scope.Scope,
   scope: string,
   sessionID: string,
   agent: string,
   counterValue: number,
   workdir: string,
-  watchdogSeconds = 15,
-  platform: NodeJS.Platform = process.platform,
-  now = 0
-) => {
-  const directory = mkdtempSync(join(tmpdir(), "commit-context-"));
+  watchdogSeconds?: number,
+  platform?: NodeJS.Platform,
+  now?: number
+) {
+  const resolvedWatchdog = watchdogSeconds ?? 15;
+  const resolvedPlatform = platform ?? process.platform;
+  const resolvedNow = now ?? 0;
 
-  try {
-    const file = join(directory, randomUUID());
+  return yield* withCaptureArtifact(parentScope, (artifact, resourceScope) =>
+    Effect.gen(function* buildAttempt() {
+      const stat = yield* Effect.try({
+        try: () => fstatSync(artifact.fd),
+        catch: () =>
+          new Error(
+            "[commit-guard] Failed to inspect private capture artifact."
+          ),
+      });
 
-    const fd = openSync(
-      file,
-      constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_NOFOLLOW |
-        constants.O_RDWR,
-      0o600
-    );
+      const command = yield* Effect.try({
+        try: () =>
+          captureCommand(
+            artifact.artifactPath,
+            resolvedWatchdog,
+            resolvedPlatform
+          ),
+        catch: () =>
+          new Error("[commit-guard] Failed to construct capture command."),
+      });
 
-    const stat = fstatSync(fd);
+      const attempt: Pending = {
+        scope,
+        sessionID,
+        agent,
+        counter: counterValue,
+        artifactPath: artifact.artifactPath,
+        directory: artifact.directory,
+        workdir,
+        fd: artifact.fd,
+        identity: { dev: stat.dev, ino: stat.ino, uid: stat.uid },
+        expires: resolvedNow + captureTimeout,
+        command,
+        resourceScope,
+      };
 
-    const attempt: Pending = {
-      scope,
-      sessionID,
-      agent,
-      counter: counterValue,
-      artifactPath: file,
-      directory,
-      workdir,
-      fd,
-      identity: { dev: stat.dev, ino: stat.ino, uid: stat.uid },
-      expires: now + captureTimeout,
-      command: captureCommand(file, watchdogSeconds, platform),
-    };
+      return attempt;
+    })
+  );
+});
 
-    return attempt;
-  } catch (error) {
-    rmSync(directory, { recursive: true, force: true });
-    throw error;
-  }
-};
-
-export const cleanup = (pending: Pending) => {
-  if (pending.closed === true) {
-    return;
-  }
-
-  pending.closed = true;
-  closeSync(pending.fd);
-  rmSync(pending.directory, { recursive: true, force: true });
-};
+export const releasePending = (pending: Pending) =>
+  Scope.close(pending.resourceScope, Exit.void);
 
 const decode = (line: string) => {
   if (

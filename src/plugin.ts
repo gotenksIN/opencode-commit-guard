@@ -3,12 +3,11 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import { Plugin, Tool } from "@opencode/plugin/effect";
-import { Cause, Clock, Effect } from "effect";
+import { Cause, Clock, Effect, Exit, Scope } from "effect";
 
 import {
   captureStatus,
   captureTimeout,
-  cleanup,
   counter,
   createPending,
   findGitRoot,
@@ -18,6 +17,7 @@ import {
   load,
   publish,
   recordState,
+  releasePending,
   resolveTargetWorkdir,
   scopeFor,
 } from "./capture.js";
@@ -45,8 +45,10 @@ type AfterEvent = Extract<HookEvent, { status: string }>;
 interface GuardState {
   ctx: Plugin.Context;
   clock: Clock.Clock;
+  activationScope: Scope.Scope;
   config: CommitGuardConfig;
   generation: string;
+  unloaded: boolean;
   pending: Map<string, Pending>;
   recentExpired: Set<string>;
   preparing: Set<string>;
@@ -143,23 +145,22 @@ const expiredCaptureError = () =>
     "[commit-guard] This commit_context capture command expired after 20 seconds before it was claimed. Call commit_context right before committing and run the returned command immediately, unchanged, in the foreground."
   );
 
-const sweep = (state: GuardState) =>
-  Effect.gen(function* sweepPending() {
-    const now = yield* state.clock.currentTimeMillis;
+const sweep = Effect.fnUntraced(function* sweepPending(state: GuardState) {
+  const now = yield* state.clock.currentTimeMillis;
 
-    for (const attempt of [...state.pending.values()].slice(0, 32)) {
-      state.pending.delete(attempt.scope);
+  for (const attempt of [...state.pending.values()].slice(0, 32)) {
+    state.pending.delete(attempt.scope);
 
-      if (attempt.claimed === undefined && now >= attempt.expires) {
-        rememberExpired(state, attempt.command);
-        cleanup(attempt);
-        yield* recordState(state.ctx, attempt, "expired");
-        yield* invalidateOwned(state.ctx, attempt);
-      } else {
-        state.pending.set(attempt.scope, attempt);
-      }
+    if (attempt.claimed === undefined && now >= attempt.expires) {
+      rememberExpired(state, attempt.command);
+      yield* releasePending(attempt);
+      yield* recordState(state.ctx, attempt, "expired");
+      yield* invalidateOwned(state.ctx, attempt);
+    } else {
+      state.pending.set(attempt.scope, attempt);
     }
-  });
+  }
+});
 
 const resolveCanonicalWorkdir = (
   sessionDirectory: string,
@@ -204,64 +205,74 @@ const validateFields = (
   return input;
 };
 
-const prepareCapture = (
+const prepareCapture = Effect.fnUntraced(function* prepare(
   state: GuardState,
   toolContext: Tool.Context,
   request: Record<string, JsonValue | undefined>,
   workdir: string,
   scope: string
-) =>
-  Effect.gen(function* prepare() {
-    const { ctx, pending, config } = state;
-    const now = yield* state.clock.currentTimeMillis;
-    const previous = pending.get(scope);
+) {
+  const { ctx, pending, config } = state;
+  const now = yield* state.clock.currentTimeMillis;
+  const previous = pending.get(scope);
 
-    if (previous !== undefined) {
-      if (request.refresh !== true && previous.claimed !== undefined) {
-        return {
-          content: `Capture claimed; permission approval or execution is pending. Wait for its foreground shell result. ${publicationGuidance} ${receiptGuidance}`,
-        };
-      }
-
-      if (request.refresh !== true && previous.workdir === workdir) {
-        previous.expires = now + captureTimeout;
-
-        return {
-          content: captureInstructions(
-            previous,
-            "Capture still pending and unclaimed. "
-          ),
-        };
-      }
-
-      pending.delete(scope);
-      cleanup(previous);
-      yield* recordState(
-        ctx,
-        previous,
-        "failed",
-        request.refresh === true
-          ? "capture replaced by refresh"
-          : "capture replaced by workdir change"
-      );
-      yield* invalidateOwned(ctx, previous);
+  if (previous !== undefined) {
+    if (request.refresh !== true && previous.claimed !== undefined) {
+      return {
+        content: `Capture claimed; permission approval or execution is pending. Wait for its foreground shell result. ${publicationGuidance} ${receiptGuidance}`,
+      };
     }
 
-    if (request.refresh !== true) {
-      const baseline = yield* load(ctx, scope);
+    if (request.refresh !== true && previous.workdir === workdir) {
+      previous.expires = now + captureTimeout;
 
-      if (
-        baseline !== undefined &&
-        baseline.directory === findGitRoot(workdir)
-      ) {
-        return { content: baselineGuidance(baseline, config) };
-      }
+      return {
+        content: captureInstructions(
+          previous,
+          "Capture still pending and unclaimed. "
+        ),
+      };
     }
 
-    const count = yield* invalidate(ctx, scope);
+    pending.delete(scope);
+    yield* releasePending(previous);
+    yield* recordState(
+      ctx,
+      previous,
+      "failed",
+      request.refresh === true
+        ? "capture replaced by refresh"
+        : "capture replaced by workdir change"
+    );
+    yield* invalidateOwned(ctx, previous);
+  }
 
-    const attempt = yield* Effect.sync(() =>
-      createPending(
+  if (request.refresh !== true) {
+    const baseline = yield* load(ctx, scope);
+
+    if (baseline !== undefined && baseline.directory === findGitRoot(workdir)) {
+      return { content: baselineGuidance(baseline, config) };
+    }
+  }
+
+  if (state.unloaded) {
+    return yield* Effect.fail(
+      new Error("[commit-guard] Plugin unloaded before capture preparation.")
+    );
+  }
+
+  const count = yield* invalidate(ctx, scope);
+
+  const attempt = yield* Effect.uninterruptibleMask(() =>
+    Effect.gen(function* handoff() {
+      if (state.unloaded) {
+        return yield* Effect.fail(
+          new Error("[commit-guard] Plugin unloaded before capture handoff.")
+        );
+      }
+
+      const created = yield* createPending(
+        state.activationScope,
         scope,
         toolContext.sessionID,
         toolContext.agent,
@@ -270,18 +281,51 @@ const prepareCapture = (
         15,
         process.platform,
         now
-      )
-    );
+      );
 
-    pending.set(scope, attempt);
+      pending.set(scope, created);
 
+      return created;
+    })
+  );
+
+  return yield* Effect.gen(function* finishPrepare() {
     const status =
       state.failures.get(scope) ?? (yield* captureStatus(ctx, scope));
 
     yield* recordState(ctx, attempt, "prepared");
 
+    if (state.unloaded || pending.get(scope) !== attempt) {
+      return yield* Effect.fail(
+        new Error(
+          "[commit-guard] Capture preparation was superseded before completion. Call commit_context again."
+        )
+      );
+    }
+
     return { content: captureInstructions(attempt, status) };
-  });
+  }).pipe(
+    Effect.onExit((exit) =>
+      Exit.isFailure(exit)
+        ? Effect.gen(function* rollbackPrepared() {
+            if (pending.get(scope) === attempt) {
+              pending.delete(scope);
+            }
+
+            yield* invalidateOwned(ctx, attempt).pipe(
+              Effect.catchCause(() => Effect.void)
+            );
+          }).pipe(
+            Effect.ensuring(
+              Scope.close(attempt.resourceScope, exit).pipe(
+                Effect.catchCause(() => Effect.void)
+              )
+            )
+          )
+        : Effect.void
+    )
+  );
+});
 
 const runCommitContext = (
   state: GuardState,
@@ -406,71 +450,70 @@ const claimMismatchReason = (
   return null;
 };
 
-const claimCapture = (
+const claimCapture = Effect.fnUntraced(function* claim(
   state: GuardState,
   event: BeforeEvent,
   input: Record<string, JsonValue | undefined>,
   attempt: Pending
-) =>
-  Effect.gen(function* claim() {
-    const now = yield* state.clock.currentTimeMillis;
+) {
+  const now = yield* state.clock.currentTimeMillis;
 
-    if (attempt.claimed === undefined && now >= attempt.expires) {
-      state.pending.delete(attempt.scope);
-      rememberExpired(state, attempt.command);
-      cleanup(attempt);
-      yield* recordState(state.ctx, attempt, "expired");
-      yield* invalidateOwned(state.ctx, attempt);
-      yield* Effect.fail(expiredCaptureError());
+  if (attempt.claimed === undefined && now >= attempt.expires) {
+    state.pending.delete(attempt.scope);
+    rememberExpired(state, attempt.command);
+    yield* releasePending(attempt);
+    yield* recordState(state.ctx, attempt, "expired");
+    yield* invalidateOwned(state.ctx, attempt);
+    yield* Effect.fail(expiredCaptureError());
 
-      return;
-    }
+    return;
+  }
 
-    const session = yield* state.ctx.session.get({
-      sessionID: event.sessionID,
-    });
-
-    const sessionDirectory =
-      session.location.directory ?? state.ctx.location.directory;
-
-    const nowAfterSession = yield* state.clock.currentTimeMillis;
-
-    if (state.pending.get(attempt.scope) !== attempt) {
-      yield* Effect.fail(
-        new Error(
-          "[commit-guard] Capture is no longer active. Call commit_context with refresh: true."
-        )
-      );
-
-      return;
-    }
-
-    if (attempt.claimed === undefined && nowAfterSession >= attempt.expires) {
-      state.pending.delete(attempt.scope);
-      rememberExpired(state, attempt.command);
-      cleanup(attempt);
-      yield* recordState(state.ctx, attempt, "expired");
-      yield* invalidateOwned(state.ctx, attempt);
-      yield* Effect.fail(expiredCaptureError());
-
-      return;
-    }
-
-    const reason = claimMismatchReason(event, input, attempt, sessionDirectory);
-
-    if (reason !== null) {
-      yield* Effect.fail(
-        new Error(
-          `[commit-guard] Capture must use its exact foreground shell command in the original session and workdir (${reason}). Call commit_context with refresh: true.`
-        )
-      );
-
-      return;
-    }
-
-    attempt.claimed = { messageID: event.messageID, id: event.id };
-    yield* recordState(state.ctx, attempt, "claimed");
+  const session = yield* state.ctx.session.get({
+    sessionID: event.sessionID,
   });
+
+  const sessionDirectory =
+    session.location.directory ?? state.ctx.location.directory;
+
+  const nowAfterSession = yield* state.clock.currentTimeMillis;
+
+  if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
+    yield* Effect.fail(
+      new Error(
+        "[commit-guard] Capture is no longer active. Call commit_context with refresh: true."
+      )
+    );
+
+    return;
+  }
+
+  if (attempt.claimed === undefined && nowAfterSession >= attempt.expires) {
+    state.pending.delete(attempt.scope);
+    rememberExpired(state, attempt.command);
+    yield* releasePending(attempt);
+    yield* recordState(state.ctx, attempt, "expired");
+    yield* invalidateOwned(state.ctx, attempt);
+    yield* Effect.fail(expiredCaptureError());
+
+    return;
+  }
+
+  const reason = claimMismatchReason(event, input, attempt, sessionDirectory);
+
+  if (reason !== null) {
+    yield* Effect.fail(
+      new Error(
+        `[commit-guard] Capture must use its exact foreground shell command in the original session and workdir (${reason}). Call commit_context with refresh: true.`
+      )
+    );
+
+    return;
+  }
+
+  attempt.claimed = { messageID: event.messageID, id: event.id };
+  yield* recordState(state.ctx, attempt, "claimed");
+});
 
 const verifyBaselineAndValidate = (
   state: GuardState,
@@ -730,6 +773,10 @@ const publishCapturedAttempt = (
       return "capture session or workspace no longer matches";
     }
 
+    if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
+      return "capture was superseded by a refresh";
+    }
+
     const baseline = yield* Effect.try(() => importCapture(attempt)).pipe(
       Effect.orElseSucceed(() => null)
     );
@@ -740,6 +787,10 @@ const publishCapturedAttempt = (
       ctx.location.workspaceID !== undefined
     ) {
       return "private artifact is invalid or incomplete (END required)";
+    }
+
+    if (state.unloaded || state.pending.get(attempt.scope) !== attempt) {
+      return "capture was superseded by a refresh";
     }
 
     const now = yield* state.clock.currentTimeMillis;
@@ -794,12 +845,12 @@ const rememberFailure = (state: GuardState, scope: string, reason: string) => {
   }
 };
 
-const finalizeAttempt = (
+const finalizeAttempt = Effect.fnUntraced(function* finalize(
   state: GuardState,
   attempt: Pending,
   outcome: Baseline | string
-) =>
-  Effect.gen(function* finalize() {
+) {
+  yield* Effect.gen(function* recordOutcome() {
     if (state.pending.get(attempt.scope) === attempt) {
       state.pending.delete(attempt.scope);
     }
@@ -809,16 +860,17 @@ const finalizeAttempt = (
       yield* recordState(state.ctx, attempt, "failed", outcome).pipe(
         Effect.catchCause(() => Effect.void)
       );
-      yield* invalidateOwned(state.ctx, attempt);
+      yield* invalidateOwned(state.ctx, attempt).pipe(
+        Effect.catchCause(() => Effect.void)
+      );
     }
   }).pipe(
     Effect.ensuring(
-      Effect.sync(() => {
-        cleanup(attempt);
-      })
+      releasePending(attempt).pipe(Effect.catchCause(() => Effect.void))
     ),
     Effect.catchCause(() => Effect.void)
   );
+});
 
 const handleAfterExecute = (state: GuardState, event: AfterEvent) =>
   Effect.gen(function* after() {
@@ -878,12 +930,15 @@ export const plugin = Plugin.define({
     Effect.gen(function* setup() {
       const config = yield* Effect.sync(() => parseConfig(ctx.options));
       const clock = yield* Clock.Clock;
+      const activationScope = yield* Effect.scope;
 
       const state: GuardState = {
         ctx,
         clock,
+        activationScope,
         config,
         generation: randomUUID(),
+        unloaded: false,
         pending: new Map(),
         recentExpired: new Set(),
         preparing: new Set(),
@@ -893,18 +948,31 @@ export const plugin = Plugin.define({
 
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* unload() {
-          for (const attempt of state.pending.values()) {
-            cleanup(attempt);
-            yield* recordState(
-              ctx,
-              attempt,
-              "failed",
-              "plugin unloaded before publication"
-            );
-            yield* invalidateOwned(ctx, attempt);
-          }
+          state.unloaded = true;
+          const remaining = [...state.pending.values()];
 
           state.pending.clear();
+
+          for (const attempt of remaining) {
+            yield* Effect.gen(function* cleanupAttempt() {
+              yield* recordState(
+                ctx,
+                attempt,
+                "failed",
+                "plugin unloaded before publication"
+              ).pipe(Effect.catchCause(() => Effect.void));
+              yield* invalidateOwned(ctx, attempt).pipe(
+                Effect.catchCause(() => Effect.void)
+              );
+            }).pipe(
+              Effect.ensuring(
+                releasePending(attempt).pipe(
+                  Effect.catchCause(() => Effect.void)
+                )
+              ),
+              Effect.catchCause(() => Effect.void)
+            );
+          }
         })
       );
       yield* ctx.tool.transform((editor) => {
