@@ -1,7 +1,7 @@
 {
   "name": "opencode-commit-guard",
   "version": "1.4.0",
-  "description": "OpenCode V2 plugin enforcing git commit format rules",
+  "description": "OpenCode plugin enforcing git commit format rules",
   "homepage": "https://github.com/gotenksIN/opencode-commit-guard",
   "license": "MIT",
   "author": {

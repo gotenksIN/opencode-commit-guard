@@ -593,6 +593,34 @@ describe("tool pass-through and guardrails", () => {
     }),
     timeout
   );
+
+  test.each([
+    ["non-object input", "git status", "Cannot inspect non-object tool input"],
+    [
+      "non-string command",
+      { command: 42 },
+      "Invalid command; expected a literal command string",
+    ],
+    [
+      "non-string workdir",
+      { command: "git status", workdir: 42 },
+      "Invalid workdir; expected a string",
+    ],
+    [
+      "non-boolean background",
+      { command: "git status", background: "true" },
+      "Invalid background; expected a boolean",
+    ],
+  ] as const)(
+    "validates raw shell input in execute.before before the tool decoder: %s",
+    async (_label, rawInput, expected) => {
+      await withFixture(async ({ repo, host: start }) => {
+        const host = await start({ directory: repo("false") });
+
+        await rejects(host.execute("shell", rawInput), expected);
+      });
+    }
+  );
 });
 
 describe("full Code Mode", () => {
