@@ -20,6 +20,7 @@ import { Location } from "@opencode/core/location";
 import { Permission } from "@opencode/core/permission";
 import { PersistentPty } from "@opencode/core/persistent-pty";
 import { PluginHost } from "@opencode/core/plugin/host";
+import { RipgrepBinary } from "@opencode/core/ripgrep/binary";
 import { AbsolutePath } from "@opencode/core/schema";
 import { Session } from "@opencode/core/session";
 import { SessionMessage } from "@opencode/core/session/message";
@@ -88,6 +89,7 @@ const root = LayerNode.group([
   FileWrite.node,
   Flag.node,
   Job.node,
+  RipgrepBinary.node,
   Shell.node,
   Shell.daemonNode,
   ShellSelect.node,
