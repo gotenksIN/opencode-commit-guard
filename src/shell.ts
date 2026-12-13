@@ -97,6 +97,10 @@ const wrapperArgsWithValue = new Map([
   ["command", new Set<string>()],
   ["nohup", new Set<string>()],
   ["builtin", new Set<string>()],
+  ["timeout", new Set(["-k", "--kill-after", "-s", "--signal"])],
+  ["nice", new Set(["-n", "--adjustment"])],
+  ["stdbuf", new Set(["-i", "--input", "-o", "--output", "-e", "--error"])],
+  ["setsid", new Set<string>()],
 ]);
 
 const booleanCommitFlags = new Map<string, [string, boolean]>([
@@ -293,14 +297,20 @@ const consumeQuotedParameter = (
   }
 
   let quote = false;
+  const substitutions: string[] = [];
 
   for (let i = start + 2; i < command.length; i += 1) {
     const character = command[i];
 
     if (character === "`" || (character === "$" && command[i + 1] === "(")) {
-      throw inspectionError(
-        "Cannot inspect command substitutions inside a double-quoted parameter expansion. Run substitutions separately or quote literal text."
-      );
+      const result =
+        character === "`"
+          ? consumeBackticks(command, i, true)
+          : consumeCommandSubstitution(command, i, nesting + 1);
+
+      substitutions.push(result.content);
+      i = result.end - 1;
+      continue;
     }
 
     if (character === "\\") {
@@ -308,9 +318,13 @@ const consumeQuotedParameter = (
     } else if (character === '"') {
       quote = !quote;
     } else if (character === "$" && command[i + 1] === "{") {
-      i = consumeQuotedParameter(command, i, nesting + 1) - 1;
+      const nested: { end: number; substitutions: string[] } =
+        consumeQuotedParameter(command, i, nesting + 1);
+
+      substitutions.push(...nested.substitutions);
+      i = nested.end - 1;
     } else if (character === "}" && !quote) {
-      return i + 1;
+      return { end: i + 1, substitutions };
     }
   }
 
@@ -352,10 +366,11 @@ const scanDoubleQuote = (command: string, start: number, nesting: number) => {
       expansion = true;
       i = result.end;
     } else if (character === "$" && command[i + 1] === "{") {
-      const end = consumeQuotedParameter(command, i);
-      content += command.slice(i, end);
+      const param = consumeQuotedParameter(command, i, nesting + 1);
+      content += command.slice(i, param.end);
+      substitutions.push(...param.substitutions);
       expansion = true;
-      i = end;
+      i = param.end;
     } else {
       expansion ||= isExpansion(command, i);
       content += character;
@@ -701,6 +716,24 @@ const consumeCommandSubstitution: (
   );
 };
 
+const tryConsumeHeredocBackticks = (body: string, start: number) => {
+  let content = "";
+
+  for (let i = start + 1; i < body.length; i += 1) {
+    if (body[i] === "`") {
+      return { content, end: i + 1 };
+    }
+
+    if (body[i] === "\\" && ["$", "`", "\\"].includes(body[i + 1] ?? "")) {
+      i += 1;
+    }
+
+    content += body[i];
+  }
+
+  return null;
+};
+
 const heredocSubstitutions = (body: string) => {
   const substitutions: string[] = [];
 
@@ -708,9 +741,15 @@ const heredocSubstitutions = (body: string) => {
     if (body[i] === "\\" && ["\\", "$", "`"].includes(body[i + 1] ?? "")) {
       i += 1;
     } else if (body[i] === "`") {
-      throw inspectionError(
-        "Cannot validate command substitutions in an unquoted heredoc. Quote the delimiter, for example: <<'EOF'."
-      );
+      const backticks = tryConsumeHeredocBackticks(body, i);
+
+      if (backticks !== null) {
+        if (/\bgit\b/u.test(backticks.content)) {
+          substitutions.push(backticks.content);
+        }
+
+        i = backticks.end - 1;
+      }
     } else if (body.slice(i, i + 2) === "$(") {
       const result = consumeCommandSubstitution(body, i);
       substitutions.push(result.content);
@@ -997,58 +1036,254 @@ const readOperator = (
   return null;
 };
 
+interface TopLevelShellState {
+  tokens: ShellToken[];
+  heredocs: (HeredocDelimiter & { index: number })[];
+  cases: CaseState[];
+  depth: number;
+  arithmeticDepth: number | undefined;
+  atCommandStart: boolean;
+  timeOption: boolean;
+}
+
+const stepTopLevelCaseSyntax = (
+  command: string,
+  i: number,
+  state: TopLevelShellState
+) => {
+  const activeCase = state.cases.at(-1);
+
+  if (activeCase === undefined || activeCase.depth !== state.depth) {
+    return null;
+  }
+
+  if (
+    activeCase.phase === "body" &&
+    /^;(?:;|&)/u.test(command.slice(i, i + 2))
+  ) {
+    const terminator =
+      command.slice(i, i + 3) === ";;&" ? ";;&" : command.slice(i, i + 2);
+
+    state.tokens.push({ type: "operator", value: terminator });
+    activeCase.phase = "pattern";
+    activeCase.patternStart = true;
+    state.atCommandStart = true;
+    state.timeOption = false;
+
+    return i + terminator.length;
+  }
+
+  if (activeCase.phase !== "pattern") {
+    return null;
+  }
+
+  const ch = command[i];
+
+  if (ch === "(" || (ch === "|" && command[i + 1] !== "|")) {
+    activeCase.patternStart = false;
+
+    return i + 1;
+  }
+
+  if (ch === ")") {
+    activeCase.phase = "body";
+    state.tokens.push({ type: "operator", value: ")" });
+    state.atCommandStart = true;
+    state.timeOption = false;
+
+    return i + 1;
+  }
+
+  return ch === "\n" ? i + 1 : null;
+};
+
+const emitTopLevelCaseWord = (
+  word: WordResult,
+  state: TopLevelShellState,
+  activeCase: CaseState
+) => {
+  if (activeCase.phase === "word") {
+    activeCase.phase = "in";
+    state.tokens.push({
+      type: "word",
+      value: word.content,
+      substitutions: word.substitutions,
+      caseSyntax: true,
+    });
+
+    return true;
+  }
+
+  if (activeCase.phase === "in") {
+    if (word.quoted !== true && word.content === "in") {
+      activeCase.phase = "pattern";
+      state.tokens.push({ type: "operator", value: "in" });
+
+      return true;
+    }
+
+    state.cases.pop();
+
+    return false;
+  }
+
+  if (activeCase.phase === "pattern") {
+    if (
+      word.quoted !== true &&
+      word.content === "esac" &&
+      activeCase.patternStart
+    ) {
+      state.cases.pop();
+      state.tokens.push({ type: "operator", value: "esac" });
+      state.atCommandStart = true;
+      state.timeOption = false;
+
+      return true;
+    }
+
+    activeCase.patternStart = false;
+    state.tokens.push({
+      type: "word",
+      value: word.content,
+      substitutions: word.substitutions,
+      caseSyntax: true,
+    });
+
+    return true;
+  }
+
+  if (
+    activeCase.phase === "body" &&
+    state.atCommandStart &&
+    word.quoted !== true &&
+    word.content === "esac"
+  ) {
+    state.cases.pop();
+    state.tokens.push({ type: "operator", value: "esac" });
+    state.atCommandStart = true;
+    state.timeOption = false;
+
+    return true;
+  }
+
+  return false;
+};
+
+const emitTopLevelWord = (word: WordResult, state: TopLevelShellState) => {
+  const activeCase = state.cases.at(-1);
+
+  if (
+    activeCase !== undefined &&
+    activeCase.depth === state.depth &&
+    emitTopLevelCaseWord(word, state, activeCase)
+  ) {
+    return;
+  }
+
+  if (state.atCommandStart && word.quoted !== true && word.content === "case") {
+    state.cases.push({ depth: state.depth, phase: "word", patternStart: true });
+    state.tokens.push({ type: "operator", value: "case" });
+    state.atCommandStart = false;
+    state.timeOption = false;
+
+    return;
+  }
+
+  state.tokens.push({
+    type: "word",
+    value: word.content,
+    substitutions: word.substitutions,
+    expansion: word.expansion,
+  });
+
+  if (state.atCommandStart) {
+    state.atCommandStart =
+      (state.timeOption && (word.content === "-p" || word.content === "--")) ||
+      commandPrefixes.has(word.content) ||
+      word.content === "for";
+    state.timeOption =
+      word.content === "time" || (state.timeOption && word.content === "-p");
+  }
+};
+
+const stepTopLevelOperator = (
+  command: string,
+  i: number,
+  operator: string,
+  state: TopLevelShellState
+) => {
+  if (operator === "(") {
+    if (
+      state.arithmeticDepth === undefined &&
+      command[i + 1] === "(" &&
+      isArithmeticCommandPosition(state.tokens)
+    ) {
+      state.arithmeticDepth = state.depth;
+    }
+
+    state.depth += 1;
+  } else if (operator === ")") {
+    state.depth -= 1;
+
+    if (state.depth === state.arithmeticDepth) {
+      state.arithmeticDepth = undefined;
+    }
+  }
+
+  state.tokens.push({ type: "operator", value: operator });
+  state.atCommandStart = true;
+  state.timeOption = false;
+
+  let next = i + operator.length;
+
+  if (operator === "\n") {
+    for (const heredoc of state.heredocs) {
+      const body = consumeHeredoc(command, next, heredoc);
+      next = body.end;
+      const target = state.tokens[heredoc.index];
+
+      if (target !== undefined) {
+        state.tokens[heredoc.index] = {
+          ...target,
+          heredoc: { body: body.content, quoted: heredoc.quoted },
+          substitutions: heredoc.quoted
+            ? undefined
+            : heredocSubstitutions(body.content),
+        };
+      }
+    }
+
+    state.heredocs.length = 0;
+  }
+
+  return next;
+};
+
 const tokenizeShell = (command: string) => {
-  const tokens: ShellToken[] = [];
-  const heredocs: (HeredocDelimiter & { index: number })[] = [];
-  let depth = 0;
-  let arithmeticDepth: number | undefined;
+  const state: TopLevelShellState = {
+    tokens: [],
+    heredocs: [],
+    cases: [],
+    depth: 0,
+    arithmeticDepth: undefined,
+    atCommandStart: true,
+    timeOption: false,
+  };
+
   let i = 0;
 
   while ((i = skipTrivia(command, i)) < command.length) {
-    const operator = readOperator(command, i, tokens);
+    const caseNext = stepTopLevelCaseSyntax(command, i, state);
+
+    if (caseNext !== null) {
+      i = caseNext;
+      continue;
+    }
+
+    const operator = readOperator(command, i, state.tokens);
 
     if (operator !== null) {
-      if (operator === "(") {
-        if (
-          arithmeticDepth === undefined &&
-          command[i + 1] === "(" &&
-          isArithmeticCommandPosition(tokens)
-        ) {
-          arithmeticDepth = depth;
-        }
-
-        depth += 1;
-      } else if (operator === ")") {
-        depth -= 1;
-
-        if (depth === arithmeticDepth) {
-          arithmeticDepth = undefined;
-        }
-      }
-
-      tokens.push({ type: "operator", value: operator });
-      i += operator.length;
-
-      if (operator === "\n") {
-        for (const heredoc of heredocs) {
-          const body = consumeHeredoc(command, i, heredoc);
-          i = body.end;
-          const target = tokens[heredoc.index];
-
-          if (target !== undefined) {
-            tokens[heredoc.index] = {
-              ...target,
-              heredoc: { body: body.content, quoted: heredoc.quoted },
-              substitutions: heredoc.quoted
-                ? undefined
-                : heredocSubstitutions(body.content),
-            };
-          }
-        }
-
-        heredocs.length = 0;
-      }
-
+      i = stepTopLevelOperator(command, i, operator, state);
       continue;
     }
 
@@ -1057,17 +1292,20 @@ const tokenizeShell = (command: string) => {
     )?.[0];
 
     if (redirect !== undefined) {
-      tokens.push({ type: "redirect", value: redirect });
+      state.tokens.push({ type: "redirect", value: redirect });
 
-      if (arithmeticDepth === undefined && /^\d*<<-?$/u.test(redirect)) {
+      if (state.arithmeticDepth === undefined && /^\d*<<-?$/u.test(redirect)) {
         const result = readHeredocDelimiter(
           command,
           i + redirect.search(/</u),
           0
         );
 
-        heredocs.push({ ...result.delimiter, index: tokens.length - 1 });
-        tokens.push({ type: "word", value: result.delimiter.delimiter });
+        state.heredocs.push({
+          ...result.delimiter,
+          index: state.tokens.length - 1,
+        });
+        state.tokens.push({ type: "word", value: result.delimiter.delimiter });
         i = result.end;
       } else {
         i += redirect.length;
@@ -1077,20 +1315,15 @@ const tokenizeShell = (command: string) => {
     }
 
     const word = scanWord(command, i, 0);
-    tokens.push({
-      type: "word",
-      value: word.content,
-      substitutions: word.substitutions,
-      expansion: word.expansion,
-    });
+    emitTopLevelWord(word, state);
     i = word.end;
   }
 
-  if (heredocs.length > 0) {
+  if (state.heredocs.length > 0) {
     throw incompleteHeredoc();
   }
 
-  return tokens;
+  return state.tokens;
 };
 
 const extractCommandWords = (tokens: readonly ShellToken[]) => {
@@ -1106,7 +1339,7 @@ const extractCommandWords = (tokens: readonly ShellToken[]) => {
     if (token.type === "redirect") {
       const hasEmbeddedTarget = /[<>]&(?:\d+|-)$/u.test(token.value);
       i += !hasEmbeddedTarget && tokens[i + 1]?.type === "word" ? 1 : 0;
-    } else if (token.type === "word") {
+    } else if (token.type === "word" && token.caseSyntax !== true) {
       words.push(token);
     }
   }
@@ -1164,6 +1397,10 @@ const findCommandStart = (words: readonly string[]) => {
       }
 
       index = skipWrapperOptions(words, index + 1, valued);
+
+      if (word === "timeout" && index < words.length) {
+        index += 1;
+      }
     }
   }
 
@@ -1176,6 +1413,7 @@ const consumeGitGlobalOptions = (
 ) => {
   let index = start;
   let targetError: string | undefined;
+  let expandedGlobalOption = false;
 
   while (index < words.length) {
     const token = words[index];
@@ -1186,12 +1424,6 @@ const consumeGitGlobalOptions = (
 
     const argument = token.value;
 
-    if (token.expansion === true) {
-      throw inspectionError(
-        "Cannot inspect dynamic Git options or subcommands. Use literal command words."
-      );
-    }
-
     if (argument === "--") {
       if (words[index + 1]?.expansion === true) {
         throw inspectionError(
@@ -1199,10 +1431,16 @@ const consumeGitGlobalOptions = (
         );
       }
 
-      return { index: index + 1, targetError };
+      return { index: index + 1, targetError, expandedGlobalOption };
     }
 
     if (!argument.startsWith("-")) {
+      if (token.expansion === true) {
+        throw inspectionError(
+          "Cannot inspect a dynamic Git subcommand. Use literal command words."
+        );
+      }
+
       break;
     }
 
@@ -1215,10 +1453,15 @@ const consumeGitGlobalOptions = (
         "Git global directory or configuration flags can change the commit target or signing policy. Use a direct git commit in the captured workdir.";
     }
 
-    index += gitGlobalOptionsWithArg.has(argument) ? 2 : 1;
+    if (token.expansion === true) {
+      expandedGlobalOption = true;
+      index += 1;
+    } else {
+      index += gitGlobalOptionsWithArg.has(argument) ? 2 : 1;
+    }
   }
 
-  return { index, targetError };
+  return { index, targetError, expandedGlobalOption };
 };
 
 interface CommitArguments {
@@ -1352,7 +1595,7 @@ const parseCommitArguments = (words: readonly ShellToken[], start: number) => {
 
 const isGitExecutable = (executable: string, mode: ShellMode) =>
   mode === "pwsh"
-    ? /^(?:.*[/\\])?git(?:\.exe)?$/iu.test(executable)
+    ? /^(?:.*[/\\])?git(?:\.(?:exe|cmd))?$/iu.test(executable)
     : executable === "git" || executable.endsWith("/git");
 
 const extractInvocation = (
@@ -1366,10 +1609,30 @@ const extractInvocation = (
     return null;
   }
 
+  if (mode === "pwsh") {
+    for (const token of words.slice(start + 1)) {
+      if (token.splat === true) {
+        throw inspectionError(
+          "Cannot inspect PowerShell splatting (@var) on git commands. Supply literal arguments."
+        );
+      }
+
+      if (token.stopParsingError !== undefined) {
+        throw inspectionError(token.stopParsingError);
+      }
+    }
+  }
+
   const global = consumeGitGlobalOptions(words, start + 1);
 
   if (words[global.index]?.value !== "commit") {
     return null;
+  }
+
+  if (global.expandedGlobalOption && global.targetError === undefined) {
+    throw inspectionError(
+      "Cannot inspect dynamic Git options or subcommands. Use literal command words."
+    );
   }
 
   const wrapperChange = words
@@ -1406,9 +1669,7 @@ const consumeShellOptions = (words: readonly ShellToken[], start: number) => {
     const shortOptions = /^[+-][a-zA-Z]+$/u.test(option);
 
     if (shortOptions && /[oO]/u.test(option) && !/[oO]$/u.test(option)) {
-      throw inspectionError(
-        "Cannot parse shell options reliably. Simplify the unsupported syntax."
-      );
+      return { index, executeString, opaque: true };
     }
 
     const next = words[index + 1]?.value;
@@ -1420,15 +1681,22 @@ const consumeShellOptions = (words: readonly ShellToken[], start: number) => {
         : 1;
   }
 
-  return { index, executeString };
+  return { index, executeString, opaque: false };
 };
+
+const hasGitAndCommit = (text: string) =>
+  /\bgit(?:\.(?:exe|cmd))?\b/iu.test(text) && /\bcommit\b/iu.test(text);
 
 const extractShellCBody = (words: readonly ShellToken[], start: number) => {
   if (!/^(?:.*\/)?(?:bash|sh|zsh)$/u.test(words[start]?.value ?? "")) {
     return null;
   }
 
-  const { index, executeString } = consumeShellOptions(words, start);
+  const { index, executeString, opaque } = consumeShellOptions(words, start);
+
+  if (opaque) {
+    return { kind: "opaque" as const };
+  }
 
   if (!executeString) {
     return null;
@@ -1436,22 +1704,34 @@ const extractShellCBody = (words: readonly ShellToken[], start: number) => {
 
   const body = words[index];
 
-  if (body === undefined || body.expansion === true) {
-    throw inspectionError(
-      "Cannot parse an expanded or missing shell -c body reliably. Use a literal shell body; if committing, run git commit directly."
-    );
+  if (body === undefined) {
+    return { kind: "opaque" as const };
+  }
+
+  if (body.expansion === true) {
+    if (hasGitAndCommit(body.value)) {
+      throw inspectionError(
+        "Cannot validate git commit inside an expanded shell -c body. Run git commit directly."
+      );
+    }
+
+    return { kind: "opaque" as const };
   }
 
   if (
     /^(?:.*\/)?sh$/u.test(words[start]?.value ?? "") &&
     body.value.includes("$'")
   ) {
-    throw inspectionError(
-      "Cannot parse $' quoting portably in sh -c. Use a literal bash -c or zsh -c body."
-    );
+    if (/\bgit\b/u.test(body.value)) {
+      throw inspectionError(
+        "Cannot parse $' quoting portably in sh -c. Use a literal bash -c or zsh -c body."
+      );
+    }
+
+    return { kind: "opaque" as const };
   }
 
-  return body.value;
+  return { kind: "body" as const, body: body.value };
 };
 
 const attachStdinHeredoc = (
@@ -1530,6 +1810,9 @@ const pwshTargetMutators = new Set([
   "sv",
   "iex",
   "invoke-expression",
+  "start-process",
+  "saps",
+  "start",
   ".",
 ]);
 
@@ -1975,22 +2258,46 @@ const scanPwshStopParsing = (command: string, start: number) => {
   const raw = command.slice(contentStart, end);
 
   if (/%[^%\r\n]+%/u.test(raw)) {
-    throw inspectionError(
-      "Cannot inspect PowerShell stop-parsing (--%) with %VAR% expansion. Supply literal arguments."
-    );
+    return {
+      tokens: [
+        {
+          type: "word",
+          value: raw,
+          stopParsingError:
+            "Cannot inspect PowerShell stop-parsing (--%) with %VAR% expansion. Supply literal arguments.",
+        },
+      ] satisfies ShellToken[],
+      end,
+    };
   }
 
   if (/["\u201C-\u201E]/u.test(raw)) {
-    throw inspectionError(
-      "Cannot inspect quoted arguments after PowerShell stop-parsing (--%). Supply literal arguments without --%."
-    );
+    return {
+      tokens: [
+        {
+          type: "word",
+          value: raw,
+          stopParsingError:
+            "Cannot inspect quoted arguments after PowerShell stop-parsing (--%). Supply literal arguments without --%.",
+        },
+      ] satisfies ShellToken[],
+      end,
+    };
   }
 
   for (const ch of raw) {
     if (ch !== " " && isPwshHorizontalSpace(ch)) {
-      throw inspectionError(
-        "Cannot inspect non-space whitespace after PowerShell stop-parsing (--%). Supply literal arguments without --%."
-      );
+      return {
+        tokens: [
+          {
+            type: "word",
+            value: raw,
+            stopParsingError:
+              "Cannot inspect non-space whitespace after PowerShell stop-parsing (--%). Supply literal arguments without --%.",
+          },
+        ] satisfies ShellToken[],
+        end,
+      };
     }
   }
 
@@ -2234,6 +2541,7 @@ const isPwshExpressionStartChar = (
 interface PwshScannedWord extends PwshWordResult {
   quoted?: boolean;
   pureQuotedStarter?: boolean;
+  splat?: boolean;
 }
 
 const isPwshWordStop = (
@@ -2252,7 +2560,12 @@ const isPwshWordStop = (
   );
 };
 
-const scanPwshAtWord = (command: string, start: number, nesting: number) => {
+const scanPwshAtWord = (
+  command: string,
+  start: number,
+  nesting: number,
+  stopAtAssignment: boolean
+) => {
   if (command[start] !== "@") {
     return null;
   }
@@ -2260,17 +2573,43 @@ const scanPwshAtWord = (command: string, start: number, nesting: number) => {
   const second = command[start + 1] ?? "";
 
   if (isPwshSingleQuote(second) || isPwshDoubleQuote(second)) {
+    const hereString = scanPwshHereString(command, start, nesting);
+
     return {
-      ...scanPwshHereString(command, start, nesting),
+      content: hereString.content,
+      end: hereString.end,
+      expansion: hereString.expansion ?? false,
+      substitutions: hereString.substitutions ?? [],
       quoted: false,
       pureQuotedStarter: false,
+      splat: false,
+      hereString: hereString.hereString,
     };
   }
 
   if (/^[\p{L}\p{N}_]/u.test(second)) {
-    throw inspectionError(
-      "Cannot inspect PowerShell splatting (@var) reliably. Supply literal arguments."
-    );
+    let i = start + 1;
+
+    while (
+      i < command.length &&
+      !isPwshWordStop(command, i, stopAtAssignment)
+    ) {
+      i += 1;
+    }
+
+    const hereString: PwshWordResult["hereString"] = undefined;
+    const substitutions: string[] = [];
+
+    return {
+      content: command.slice(start, i),
+      end: i,
+      expansion: true,
+      substitutions,
+      quoted: false,
+      pureQuotedStarter: false,
+      splat: true,
+      hereString,
+    };
   }
 
   return null;
@@ -2282,7 +2621,7 @@ const scanPwshWord = (
   nesting: number,
   stopAtAssignment: boolean
 ) => {
-  const atWord = scanPwshAtWord(command, start, nesting);
+  const atWord = scanPwshAtWord(command, start, nesting, stopAtAssignment);
 
   if (atWord !== null) {
     return atWord;
@@ -2338,6 +2677,7 @@ const scanPwshWord = (
     substitutions,
     quoted,
     pureQuotedStarter,
+    splat: false,
     hereString,
   };
 };
@@ -2604,6 +2944,7 @@ const stepPwshWordToken = (
     substitutions: word.substitutions,
     expansion: word.expansion,
     expression: state.inExpression ? true : undefined,
+    splat: word.splat,
     hereString: word.hereString,
   });
   state.atCommandHead = false;
@@ -2663,25 +3004,19 @@ const decodePwshEncodedCommand = (encoded: string) => {
       encoded
     )
   ) {
-    throw inspectionError(
-      "Cannot decode invalid pwsh -EncodedCommand base64 payload."
-    );
+    return null;
   }
 
   const decoded = Base64.decode(encoded);
 
   if (Result.isFailure(decoded)) {
-    throw inspectionError(
-      "Cannot decode invalid pwsh -EncodedCommand base64 payload."
-    );
+    return null;
   }
 
   const bytes = Buffer.from(decoded.success);
 
   if (bytes.length % 2 !== 0) {
-    throw inspectionError(
-      "Cannot decode pwsh -EncodedCommand payload with odd UTF-16LE byte length."
-    );
+    return null;
   }
 
   return bytes.toString("utf16le");
@@ -2701,7 +3036,7 @@ const pwshSwitchTable: readonly (readonly [string, PwshSwitchKind, string])[] =
     ["version", "boolean", "v"],
     ["help", "boolean", "h"],
     ["login", "boolean", "l"],
-    ["noexit", "unsupported", "noe"],
+    ["noexit", "boolean", "noe"],
     ["noprofile", "boolean", "nop"],
     ["nologo", "boolean", "nol"],
     ["noninteractive", "boolean", "noni"],
@@ -2768,35 +3103,52 @@ const readPwshCommandArgs = (
 ) => {
   const target = words[index];
 
-  if (target === undefined || target.expansion === true) {
-    throw inspectionError(
-      "Cannot parse an expanded or missing pwsh command body reliably. Use a literal command."
-    );
+  if (target === undefined) {
+    return null;
+  }
+
+  if (kind === "command") {
+    const remaining = words.slice(index);
+    const joined = remaining.map((word) => word.value).join(" ");
+
+    if (remaining.some((word) => word.expansion === true)) {
+      if (hasGitAndCommit(joined)) {
+        throw inspectionError(
+          "Cannot validate git commit inside an expanded pwsh -Command body. Run git commit directly."
+        );
+      }
+
+      return null;
+    }
+
+    return target.value === "-" ? null : joined;
+  }
+
+  if (target.expansion === true) {
+    if (hasGitAndCommit(target.value)) {
+      throw inspectionError(
+        "Cannot validate git commit inside an expanded pwsh command body. Run git commit directly."
+      );
+    }
+
+    return null;
   }
 
   if (kind === "encodedCommand") {
     return decodePwshEncodedCommand(target.value);
   }
 
-  if (target.value === "-") {
-    throw inspectionError(
-      "Cannot inspect pwsh reading commands from standard input (-). Supply a literal command."
-    );
-  }
+  return target.value === "-" ? null : target.value;
+};
 
-  if (kind === "commandWithArgs") {
-    return target.value;
-  }
+const isPwshInfoSwitch = (raw: string) => {
+  const normalized = raw.replace(/^[/\-–-―]+/u, "").toLowerCase();
 
-  const remaining = words.slice(index);
-
-  if (remaining.some((word) => word.expansion === true)) {
-    throw inspectionError(
-      "Cannot parse an expanded pwsh -Command body reliably. Use a literal command."
-    );
-  }
-
-  return remaining.map((word) => word.value).join(" ");
+  return (
+    normalized === "?" ||
+    "help".startsWith(normalized) ||
+    "version".startsWith(normalized)
+  );
 };
 
 const extractPwshBody = (words: readonly ShellToken[], start: number) => {
@@ -2816,59 +3168,46 @@ const extractPwshBody = (words: readonly ShellToken[], start: number) => {
       break;
     }
 
-    if (token.expansion === true) {
-      throw inspectionError(
-        "Cannot inspect dynamic pwsh arguments reliably. Use literal arguments."
-      );
-    }
-
-    if (!isPwshSwitchToken(token.value)) {
-      throw inspectionError(
-        "Cannot inspect positional pwsh script files reliably. Pass a literal -Command or run git commit directly."
-      );
-    }
-
-    const kind = classifyPwshSwitch(token.value);
+    const kind =
+      token.expansion === true || !isPwshSwitchToken(token.value)
+        ? null
+        : classifyPwshSwitch(token.value);
 
     if (kind === null || kind === "unsupported") {
-      throw inspectionError(
-        `Cannot inspect unsupported pwsh switch "${token.value}" reliably. Use literal -Command or run git commit directly.`
-      );
+      return { kind: "opaque" as const };
     }
 
-    const normalized = token.value.replace(/^[/\-–-―]+/u, "").toLowerCase();
-
     if (kind === "boolean") {
-      infoFlag ||=
-        normalized === "?" ||
-        "help".startsWith(normalized) ||
-        "version".startsWith(normalized);
+      infoFlag ||= isPwshInfoSwitch(token.value);
       index += 1;
     } else if (kind === "value" || kind === "workingDirectory") {
       workingDirectoryChanged ||= kind === "workingDirectory";
       index += 2;
-    } else if (kind === "encodedCommand") {
-      encodedBody = readPwshCommandArgs(words, index + 1, kind);
-      index += 2;
     } else {
-      return {
-        body: readPwshCommandArgs(words, index + 1, kind),
-        workingDirectoryChanged,
-      };
+      const body = readPwshCommandArgs(words, index + 1, kind);
+
+      if (body === null) {
+        return { kind: "opaque" as const };
+      }
+
+      if (kind === "encodedCommand") {
+        encodedBody = body;
+        index += 2;
+      } else {
+        return { kind: "body" as const, body, workingDirectoryChanged };
+      }
     }
   }
 
   if (encodedBody !== undefined) {
-    return { body: encodedBody, workingDirectoryChanged };
+    return {
+      kind: "body" as const,
+      body: encodedBody,
+      workingDirectoryChanged,
+    };
   }
 
-  if (infoFlag) {
-    return null;
-  }
-
-  throw inspectionError(
-    "Cannot inspect bare pwsh invocation without -Command or -EncodedCommand. Supply a literal command."
-  );
+  return infoFlag ? null : { kind: "opaque" as const };
 };
 
 interface PipelineStage {
@@ -2971,22 +3310,25 @@ const resolveCommandStart = (
   mode: ShellMode
 ) => {
   if (mode === "posix") {
-    return findCommandStart(values);
+    return { start: findCommandStart(values), opaque: false };
   }
 
   const invocation = words[0]?.invocation;
 
   if (invocation !== undefined) {
-    if (words[1] === undefined || words[1].expansion === true) {
-      throw inspectionError(
-        `Cannot inspect a dynamic PowerShell ${invocation === "&" ? "call" : "dot-source"} operator (${invocation} $cmd). Use literal command words.`
-      );
+    const [, target] = words;
+
+    if (
+      target === undefined ||
+      (target.expansion === true && !isGitExecutable(target.value, mode))
+    ) {
+      return { start: 1, opaque: true };
     }
 
-    return 1;
+    return { start: 1, opaque: false };
   }
 
-  return 0;
+  return { start: 0, opaque: false };
 };
 
 const isTargetMutatorCommand = (
@@ -3000,7 +3342,12 @@ const isTargetMutatorCommand = (
   if (mode === "pwsh") {
     return (
       words[0]?.invocation === "." ||
-      words.some((word) => word.envMutator === true) ||
+      words.some(
+        (word) =>
+          word.envMutator === true ||
+          word.splat === true ||
+          word.stopParsingError !== undefined
+      ) ||
       pwshTargetMutators.has(commandName.toLowerCase())
     );
   }
@@ -3011,21 +3358,42 @@ const isTargetMutatorCommand = (
   );
 };
 
-const assertLiteralCommandName = (
-  firstWord: ShellToken | undefined,
+const assertNoIndirectGitCommit = (
+  words: readonly ShellToken[],
+  start: number,
   mode: ShellMode
 ) => {
-  if (firstWord?.expansion !== true) {
+  const commandName = words[start]?.value;
+
+  if (commandName === undefined) {
     return;
   }
 
-  if (mode === "pwsh" && firstWord.expression === true) {
+  const lowered = commandName.toLowerCase();
+
+  const isIndirect =
+    (mode === "posix" && commandName === "eval") ||
+    (mode === "pwsh" &&
+      (lowered === "iex" ||
+        lowered === "invoke-expression" ||
+        lowered === "start-process" ||
+        lowered === "saps" ||
+        lowered === "start"));
+
+  if (!isIndirect) {
     return;
   }
 
-  throw inspectionError(
-    "Cannot inspect a dynamic command name. Use literal command words."
-  );
+  const args = words
+    .slice(start + 1)
+    .map((word) => word.value)
+    .join(" ");
+
+  if (hasGitAndCommit(args)) {
+    throw inspectionError(
+      `Cannot validate git commit through ${commandName}. Run git commit directly.`
+    );
+  }
 };
 
 export interface ExtractOptions {
@@ -3067,6 +3435,105 @@ const collectStageSubstitutions = (
   return mutated;
 };
 
+const isOpaqueDynamicCommand = (
+  word: ShellToken | undefined,
+  mode: ShellMode
+) => word?.expansion === true && !isGitExecutable(word.value, mode);
+
+const analyzePipelineStage = (
+  stage: PipelineStage,
+  mode: ShellMode,
+  inheritedChangedDirectory: boolean,
+  depth: number,
+  invocations: GitCommitInvocation[]
+) => {
+  let changedDirectory = collectStageSubstitutions(
+    stage.tokens,
+    mode,
+    inheritedChangedDirectory,
+    depth,
+    invocations
+  );
+
+  const words = extractCommandWords(stage.tokens);
+  const values = words.map((token) => token.value);
+  const { start, opaque } = resolveCommandStart(words, values, mode);
+
+  if (opaque) {
+    return true;
+  }
+
+  if (mode === "pwsh" && words[start]?.expression === true) {
+    return changedDirectory || words.some((word) => word.envMutator === true);
+  }
+
+  if (isOpaqueDynamicCommand(words[start], mode)) {
+    return true;
+  }
+
+  assertNoIndirectGitCommit(words, start, mode);
+
+  if (isTargetMutatorCommand(words, values, start, mode)) {
+    changedDirectory = true;
+  }
+
+  const invocation = extractInvocation(words, start, mode);
+  const posixBody = extractShellCBody(words, start);
+  const pwshBody = extractPwshBody(words, start);
+
+  const wrapperChange =
+    mode === "posix" &&
+    values.slice(0, start).some((word) => word === "env" || isAssignment(word));
+
+  if (posixBody !== null) {
+    if (posixBody.kind === "opaque") {
+      changedDirectory = true;
+    } else {
+      invocations.push(
+        ...extractGitCommitsInternal(
+          posixBody.body,
+          "posix",
+          changedDirectory || wrapperChange,
+          depth + 1
+        ).invocations
+      );
+    }
+  }
+
+  if (pwshBody !== null) {
+    if (pwshBody.kind === "opaque") {
+      changedDirectory = true;
+    } else {
+      invocations.push(
+        ...extractGitCommitsInternal(
+          pwshBody.body,
+          "pwsh",
+          changedDirectory || wrapperChange || pwshBody.workingDirectoryChanged,
+          depth + 1
+        ).invocations
+      );
+    }
+  }
+
+  if (invocation !== null) {
+    const target = changedDirectory
+      ? {
+          ...invocation,
+          targetError:
+            "A preceding directory or environment change makes the commit target ambiguous. Run git commit in a separate shell call with the captured workdir.",
+        }
+      : invocation;
+
+    invocations.push(
+      mode === "pwsh"
+        ? attachPwshStdin(target, stage)
+        : attachStdinHeredoc(target, stage.tokens, stage.pipeline)
+    );
+  }
+
+  return changedDirectory;
+};
+
 const extractGitCommitsInternal: (
   command: string,
   mode: ShellMode,
@@ -3095,79 +3562,13 @@ const extractGitCommitsInternal: (
   let changedDirectory = inheritedDirectoryChange;
 
   for (const stage of splitPipelines(tokens, mode)) {
-    changedDirectory = collectStageSubstitutions(
-      stage.tokens,
+    changedDirectory = analyzePipelineStage(
+      stage,
       mode,
       changedDirectory,
       depth,
       invocations
     );
-
-    const words = extractCommandWords(stage.tokens);
-    const values = words.map((token) => token.value);
-    const start = resolveCommandStart(words, values, mode);
-
-    assertLiteralCommandName(words[start], mode);
-
-    if (mode === "pwsh" && words[start]?.expression === true) {
-      if (words.some((word) => word.envMutator === true)) {
-        changedDirectory = true;
-      }
-
-      continue;
-    }
-
-    if (isTargetMutatorCommand(words, values, start, mode)) {
-      changedDirectory = true;
-    }
-
-    const invocation = extractInvocation(words, start, mode);
-    const posixBody = extractShellCBody(words, start);
-    const pwshBody = extractPwshBody(words, start);
-
-    const wrapperChange =
-      mode === "posix" &&
-      values
-        .slice(0, start)
-        .some((word) => word === "env" || isAssignment(word));
-
-    if (posixBody !== null) {
-      invocations.push(
-        ...extractGitCommitsInternal(
-          posixBody,
-          "posix",
-          changedDirectory || wrapperChange,
-          depth + 1
-        ).invocations
-      );
-    }
-
-    if (pwshBody !== null) {
-      invocations.push(
-        ...extractGitCommitsInternal(
-          pwshBody.body,
-          "pwsh",
-          changedDirectory || wrapperChange || pwshBody.workingDirectoryChanged,
-          depth + 1
-        ).invocations
-      );
-    }
-
-    if (invocation !== null) {
-      const target = changedDirectory
-        ? {
-            ...invocation,
-            targetError:
-              "A preceding directory or environment change makes the commit target ambiguous. Run git commit in a separate shell call with the captured workdir.",
-          }
-        : invocation;
-
-      invocations.push(
-        mode === "pwsh"
-          ? attachPwshStdin(target, stage)
-          : attachStdinHeredoc(target, stage.tokens, stage.pipeline)
-      );
-    }
   }
 
   return { invocations, changedDirectory };

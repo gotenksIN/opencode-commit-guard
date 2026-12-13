@@ -43,6 +43,9 @@ export interface ShellToken {
   readonly expression?: boolean;
   readonly invocation?: "&" | ".";
   readonly envMutator?: boolean;
+  readonly caseSyntax?: boolean;
+  readonly splat?: boolean;
+  readonly stopParsingError?: string;
   readonly heredoc?: { readonly body: string; readonly quoted: boolean };
   readonly hereString?: { readonly body: string; readonly quoted: boolean };
 }

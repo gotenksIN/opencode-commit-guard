@@ -158,10 +158,17 @@ describe("extractGitCommits", () => {
     }).not.toThrow();
   });
 
-  test("preserves fail-closed inspection of unquoted substitution heredocs", () => {
-    expect(() =>
-      extractGitCommits("text=$(cat <<EOF\na ) b `git commit -m bad`\nEOF\n)")
-    ).toThrow("command substitutions in an unquoted heredoc");
+  test("extracts backtick and command substitutions in unquoted heredocs while allowing plain markdown backticks", () => {
+    expect(
+      extractGitCommits(
+        "text=$(cat <<EOF\na ) b `git commit -m bad`\nEOF\n)"
+      )[0]?.messages
+    ).toEqual(["bad"]);
+    expect(
+      extractGitCommits(
+        "cat <<EOF > doc.md\nUse `bun test` and `don't`.\n```ts\nconst s = \"it's\";\n```\nEOF\n"
+      )
+    ).toEqual([]);
     expect(
       extractGitCommits(
         "text=$(cat <<EOF\na ) b \\$(git commit -m bad)\nEOF\n)"
@@ -421,13 +428,15 @@ describe("extractGitCommits", () => {
       }).toThrow("shell expansion");
     }
 
+    expect(extractGitCommits(`echo "\${DIR:-$(pwd)}"`)).toEqual([]);
+
     for (const parameter of [
       `\${VAR:-"$(git commit -m bad)"}`,
       `\${VAR:-\`git commit -m bad\`}`,
     ]) {
-      expect(() => extractGitCommits(`printf %s "${parameter}"`)).toThrow(
-        "Pre-execution shell inspection failed"
-      );
+      expect(
+        extractGitCommits(`printf %s "${parameter}"`)[0]?.messages
+      ).toEqual(["bad"]);
     }
   });
 
@@ -465,24 +474,98 @@ describe("extractGitCommits", () => {
     ).toEqual(["bad"]);
   });
 
-  test("uses command-neutral pre-execution diagnostics for dynamic shell bodies", () => {
+  test("handles top-level POSIX case patterns without false positives or target mutation", () => {
+    expect(
+      extractGitCommits(
+        'case "$x" in a) echo ok ;; "$b") echo ok ;; cd) echo ok ;; esac'
+      )
+    ).toEqual([]);
+
+    const afterCase = extractGitCommits(
+      'case "$x" in a) echo ok ;; "$b") echo ok ;; cd) echo ok ;; esac; git commit -s -m "core: After case"'
+    );
+
+    expect(afterCase).toHaveLength(1);
+    expect(afterCase[0]?.messages).toEqual(["core: After case"]);
+    expect(afterCase[0]?.targetError).toBeUndefined();
+
+    expect(
+      extractGitCommits('case "$x" in a) git commit -m bad ;; esac')[0]
+        ?.messages
+    ).toEqual(["bad"]);
+    expect(
+      extractGitCommits('case "$(git commit -m bad)" in a) echo ok ;; esac')[0]
+        ?.messages
+    ).toEqual(["bad"]);
+  });
+
+  test("allows non-Git dynamic commands and opaque shell -c bodies while marking them as target mutators", () => {
     for (const command of [
+      '"$HOME/.bun/bin/bun" test',
+      "$CC --version",
       'bash -c "$SCRIPT"',
       'bash -c "FOO=$BAR pytest"',
-      "$COMMAND commit -m bad",
-      `g\${X}it commit -m bad`,
     ]) {
-      expect(() => extractGitCommits(command)).toThrow(
-        "[commit-guard] Pre-execution shell inspection failed:"
-      );
+      expect(extractGitCommits(command)).toEqual([]);
+      expect(
+        extractGitCommits(`${command}; git commit -s -m 'core: Later'`)[0]
+          ?.targetError
+      ).toContain("preceding directory or environment change");
     }
 
-    expect(() => extractGitCommits('bash -c "FOO=$BAR pytest"')).toThrow(
-      "Use a literal shell body; if committing, run git commit directly."
-    );
     expect(extractGitCommits("bash -c 'FOO=$BAR pytest'")).toEqual([]);
+    expect(() => extractGitCommits(`bash -c "git commit -m '$MSG'"`)).toThrow(
+      "expanded shell -c body"
+    );
+    expect(extractGitCommits('"$dir/git" commit -m bad')[0]?.messages).toEqual([
+      "bad",
+    ]);
     expect(() => extractGitCommits("printf 'unterminated")).toThrow(
       "[commit-guard] Pre-execution shell inspection failed:"
+    );
+  });
+
+  test("defers expanded global Git options for non-commit subcommands", () => {
+    for (const command of [
+      'git -C "$dir" status',
+      'git --git-dir="$DIR" log',
+      'git -C"$dir" diff',
+    ]) {
+      expect(extractGitCommits(command)).toEqual([]);
+    }
+
+    expect(
+      extractGitCommits('git -C "$dir" commit -s -m "core: Target"')[0]
+        ?.targetError
+    ).toContain("Git global directory or configuration flags");
+    expect(
+      extractGitCommits('git --git-dir="$DIR" commit -s -m "core: Target"')[0]
+        ?.targetError
+    ).toContain("Git global directory or configuration flags");
+  });
+
+  test("unwraps POSIX timeout, nice, stdbuf, and setsid wrappers", () => {
+    for (const command of [
+      "timeout 10 git commit -m bad",
+      "timeout -s KILL 5s git commit -m bad",
+      "nice git commit -m bad",
+      "nice -n 10 git commit -m bad",
+      "stdbuf -oL git commit -m bad",
+      "stdbuf -o L git commit -m bad",
+      "setsid git commit -m bad",
+      "setsid -w git commit -m bad",
+    ]) {
+      expect(extractGitCommits(command)[0]?.messages).toEqual(["bad"]);
+    }
+  });
+
+  test("rejects eval with literal git commit while allowing non-Git eval", () => {
+    expect(extractGitCommits('eval "$(ssh-agent -s)"')).toEqual([]);
+    expect(() => extractGitCommits('eval "git commit -m bad"')).toThrow(
+      "Cannot validate git commit through eval"
+    );
+    expect(() => extractGitCommits("eval git commit -m bad")).toThrow(
+      "Cannot validate git commit through eval"
     );
   });
 
@@ -652,9 +735,7 @@ describe("extractGitCommits", () => {
       }).toThrow("Missing scope");
     }
 
-    expect(() => extractGitCommits('bash -c "$SCRIPT"')).toThrow(
-      "if committing, run git commit directly"
-    );
+    expect(extractGitCommits('bash -c "$SCRIPT"')).toEqual([]);
   });
 
   test("explains unterminated substitutions with their opening positions", () => {
@@ -1241,38 +1322,84 @@ describe("PowerShell 7 (pwsh) parsing", () => {
     ).toBeUndefined();
   });
 
+  test("allows non-Git pwsh dynamic constructs while treating them as target mutators", () => {
+    for (const command of [
+      "Get-ChildItem @params",
+      '& "$env:ProgramFiles\\Tool\\app.exe"',
+      '. "$PSScriptRoot\\vars.ps1"',
+      "pwsh -File ./build.ps1",
+      "pwsh ./build.ps1",
+      'pwsh -NoExit -c "Get-Date"',
+      'cmd.exe --% /c "echo ok"',
+      "Start-Process notepad.exe",
+      "start https://example.com",
+      "iex 'Get-Date'",
+      "Invoke-Expression 'Write-Output ok'",
+    ]) {
+      expect(pwsh(command)).toEqual([]);
+    }
+
+    for (const mutator of [
+      '& "$env:ProgramFiles\\Tool\\app.exe"',
+      '. "$PSScriptRoot\\vars.ps1"',
+      "pwsh -File ./build.ps1",
+      "pwsh ./build.ps1",
+      "Start-Process notepad.exe",
+      "Set-Item @params",
+    ]) {
+      expect(
+        pwsh(`${mutator}; git commit -s -m 'core: After'`)[0]?.targetError
+      ).toContain("preceding directory or environment change");
+    }
+
+    expect(
+      pwsh("cmd.exe --% /c \"echo ok\" && git commit -s -m 'core: After'")[0]
+        ?.targetError
+    ).toContain("preceding directory or environment change");
+
+    expect(
+      pwsh(
+        "& 'C:\\Program Files\\Git\\cmd\\git.cmd' commit -s -m 'core: Cmd'"
+      )[0]?.messages
+    ).toEqual(["core: Cmd"]);
+    expect(pwsh('& "$dir\\git.exe" commit -m bad')[0]?.messages).toEqual([
+      "bad",
+    ]);
+    expect(pwsh('pwsh -NoExit -c "git commit -m bad"')[0]?.messages).toEqual([
+      "bad",
+    ]);
+  });
+
   test.each([
-    ["splatting", "git commit @args"],
-    ["dynamic call operator", "& $cmd commit -m 'core: Dynamic'"],
-    ["tight dynamic call operator", "&$cmd commit -m 'core: Dynamic'"],
-    ["assigned dynamic call operator", "$out = & $cmd"],
-    ["tight assigned dynamic call operator", "$out=&$cmd"],
-    ["return dynamic call operator", "return & $cmd"],
-    ["parenthesized call operator", "& ('git') commit -m bad"],
-    ["dynamic dot-source", ". $script"],
-    ["tight dynamic dot-source", ".$script"],
-    ["assigned dynamic dot-source", "$out = . $script"],
-    ["dynamic command word", "git$x commit -m bad"],
-    ["dynamic double-quoted suffix command", 'git"$x" commit -m bad'],
-    ["dynamic double-quoted prefix command", '"$x"git commit -m bad'],
-    ["dynamic slash-separated path command", '"$dir"/git commit -m bad'],
-    ["dynamic subexpression command", "g$(echo it) commit -m bad"],
-    ["dynamic path command", "C:\\$dir\\git.exe commit -m bad"],
+    ["git splatting", "git commit @args"],
+    ["git top-level splatting", "git @args"],
+    ["git dynamic subcommand", "git $sub -m bad"],
+    ["git parenthesized subcommand", "git ('commit') -m bad"],
     ["stop-parsing env var", "git commit --% -m %MSG%"],
     ["stop-parsing quoted args", 'git commit --% -s -m "core: Stop parsing"'],
     ["stop-parsing smart quotes", "git commit --% -m \u201Ccore: Smart\u201D"],
     ["stop-parsing embedded tab", "git commit --% -m\tcore:Tab"],
+    ["iex git commit", "iex 'git commit -m bad'"],
+    ["Invoke-Expression git commit", "Invoke-Expression 'git commit -m bad'"],
+    [
+      "Start-Process git commit",
+      "Start-Process git -ArgumentList 'commit','-m','bad'",
+    ],
+    [
+      "Start-Process reversed args git commit",
+      "Start-Process -ArgumentList 'commit -m bad' -FilePath git",
+    ],
+    [
+      "expanded pwsh -Command git commit",
+      `pwsh -Command "git commit -m '$msg'"`,
+    ],
+    [
+      "expanded multi-arg pwsh -Command git commit",
+      `pwsh -Command "git -C $dir" commit -m bad`,
+    ],
+    ["saps git commit", "saps git 'commit -m bad'"],
+    ["start git.exe commit", "start git.exe -ArgumentList 'commit','-m','bad'"],
     ["unmatched closing parenthesis", "git status )"],
-    ["pwsh -NoExit", "pwsh -NoExit -c 'git status'"],
-    ["pwsh -isswait", "pwsh -isswait -c 'git status'"],
-    ["pwsh -File", "pwsh -File ./commit.ps1"],
-    ["pwsh -c -", "pwsh -c -"],
-    ["pwsh -cwa -", "pwsh -cwa -"],
-    ["bare pwsh", "pwsh -NoProfile"],
-    ["pwsh -ea", "pwsh -ea AAAA -c 'git status'"],
-    ["positional pwsh script", "pwsh ./commit.ps1"],
-    ["invalid base64", "pwsh -EncodedCommand not-valid-base64!"],
-    ["odd UTF-16LE base64", "pwsh -EncodedCommand QQ=="],
     ["unterminated block comment", "git status <# unclosed"],
     ["unterminated here-string", "git commit -m @'\nunterminated"],
   ])("fails closed on %s", (_label, command) => {
