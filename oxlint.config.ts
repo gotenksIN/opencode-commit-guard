@@ -25,7 +25,7 @@ export default {
     "anti-slop/no-runtime-typeof": ["error", { allowInTypeGuards: false }],
     "landmines-testing/no-flake-masking": [
       "error",
-      { allow: { "test/plugin.test.ts": 18 } },
+      { allow: { "test/plugin.test.ts": 17 } },
     ],
     "no-restricted-imports": [
       "error",
@@ -71,12 +71,6 @@ export default {
             ],
           },
         ],
-      },
-    },
-    {
-      files: ["index.ts", "src/**/*.ts"],
-      excludeFiles: ["**/*.test.ts"],
-      rules: {
         "no-restricted-properties": [
           "error",
           {

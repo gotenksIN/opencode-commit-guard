@@ -29,7 +29,7 @@ export interface Baseline {
   readonly observedScopes: readonly string[];
 }
 
-export const BaselineRecordSchema = Schema.Struct({
+const BaselineRecordSchema = Schema.Struct({
   schema: Schema.Literal(2),
   directory: Schema.String,
   workdir: Schema.String,
@@ -42,7 +42,7 @@ const isBaselineRecord = Schema.is(BaselineRecordSchema);
 const digest = (text: string) =>
   createHash("sha256").update(text).digest("hex");
 
-export const baselineKey = (scope: string) => `baseline/${scope}`;
+const baselineKey = (scope: string) => `baseline/${scope}`;
 
 export const scopeFor = (
   ctx: Context,

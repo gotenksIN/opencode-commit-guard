@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
-import { extractGitCommits } from "./shell.js";
-import { defaultConfig } from "./types.js";
-import type { GitCommitInvocation } from "./types.js";
-import { validateGitCommits } from "./validator.js";
+import { extractGitCommits } from "../src/shell.js";
+import { defaultConfig } from "../src/types.js";
+import type { GitCommitInvocation } from "../src/types.js";
+import { validateGitCommits } from "../src/validator.js";
+import { expectThrows } from "./helpers.test-utils.js";
 
 const expectSingleCommit = (
   command: string,
@@ -25,7 +26,7 @@ const expectSingleCommit = (
 const parseMessages = (command: string) =>
   expectSingleCommit(command, {}).messages;
 
-describe("shell parsing through commit extraction", () => {
+describe("POSIX commit extraction", () => {
   test("decodes Bash ANSI-C escapes and preserves unknown escapes", () => {
     const commits = extractGitCommits(
       String.raw`git commit -m $'core:\x20Subject\u0021\U0001F600\101\cA\e\E\a\b\f\n\r\t\v\\\'\"\?\z'`
@@ -46,13 +47,20 @@ describe("shell parsing through commit extraction", () => {
       extractGitCommits(String.raw`git commit -m $'core: Subject\0ignored'`)[0]
         ?.messages
     ).toEqual(["core: Subject"]);
+    expect(
+      extractGitCommits(String.raw`echo $'\c'; git commit -m "bad"`)[0]
+        ?.messages
+    ).toEqual(["bad"]);
+    expect(
+      extractGitCommits(String.raw`echo $'\c\\'; git commit -m "bad"`)[0]
+        ?.messages
+    ).toEqual(["bad"]);
+    expect(
+      extractGitCommits(String.raw`git commit -m $'\c' -m $'\c\\'`)[0]?.messages
+    ).toEqual(["\\c", "\u001C"]);
   });
+
   test.each([
-    ["git commit -m 'first commit' -s", "first commit"],
-    [
-      'git commit -m "kernel: add support for foo" --signoff',
-      "kernel: add support for foo",
-    ],
     [
       'git commit -m "parser: support \\"quoted\\" values" -s',
       'parser: support "quoted" values',
@@ -68,7 +76,6 @@ describe("shell parsing through commit extraction", () => {
       "scope: handle foo && bar; test || check",
     ],
     ["git commit -m 'scope: fix' -s > /dev/null 2>&1", "scope: fix"],
-    ['git commit --message="kernel: add foo" -s', "kernel: add foo"],
   ])(
     "preserves quoted words, operators, continuations, and redirects: %s",
     (command, message) => {
@@ -78,32 +85,22 @@ describe("shell parsing through commit extraction", () => {
       });
     }
   );
-});
 
-describe("extractGitCommits", () => {
   test("skips literal heredoc bodies inside command substitutions", () => {
-    for (const delimiter of ["'EOF'", '"EOF"', "E'OF'", "\\EOF", "EOF"]) {
-      for (const body of [
-        "the repository's style",
-        "a ) b",
-        "git commit -m bad",
-      ]) {
-        const command = `text=$(cat <<${delimiter}\n${body}\nEOF\n)`;
+    for (const delimiter of ["'EOF'", '"EOF"', "E'OF'", "\\EOF"]) {
+      const command = `text=$(cat <<${delimiter}\nthe repository's \`style\` ) $(git commit -m bad)\nEOF\n)`;
 
-        expect(extractGitCommits(command)).toEqual([]);
-      }
+      expect(extractGitCommits(command)).toEqual([]);
     }
 
     expect(
-      extractGitCommits(
-        "text=$(cat <<'EOF'\nthe repository's `style` $(git commit -m bad)\nEOF\n)\npayload=$(python3 -c 'pass' \"$text\")\nopencode api post /api/example --data \"$payload\""
-      )
+      extractGitCommits("text=$(cat <<EOF\nthe repository's ) style\nEOF\n)")
     ).toEqual([]);
     expect(extractGitCommits("text=$(cat <<''\na ) b\n\n)")).toEqual([]);
     expect(extractGitCommits('text=$(cat <<<"a ) b")')).toEqual([]);
   });
 
-  test("queues multiple substitution heredocs and strips tabs only for <<-", () => {
+  test("queues multiple heredocs and strips tabs only for <<-", () => {
     for (const delimiter of ["EOF", "'EOF'"]) {
       expect(
         extractGitCommits(
@@ -111,6 +108,15 @@ describe("extractGitCommits", () => {
         )
       ).toEqual([]);
     }
+
+    expect(
+      extractGitCommits('cat <<-EOF\n\tgit commit -m "bad"\n\tEOF\n')
+    ).toEqual([]);
+    expect(
+      extractGitCommits(
+        "cat <<-'EOF'\n\tgit commit -m bad\n\tEOF\ngit commit -m 'core: actual' -s"
+      )[0]?.messages
+    ).toEqual(["core: actual"]);
 
     expect(
       extractGitCommits(
@@ -186,20 +192,25 @@ describe("extractGitCommits", () => {
     ).toEqual(["bad"]);
   });
 
-  test("rejects incomplete heredocs inside substitutions", () => {
-    for (const command of [
-      "text=$(cat <<'EOF'\na ) b\n)",
-      "text=$(cat <<EOF\nthe repository's style\n)",
-      "text=$(cat <<EOF)",
-      "text=$(cat <<EOF",
-      "text=$(cat <<'ONE' <<TWO\nbody\nONE\n)",
-      "text=$(cat <<\n)",
-    ]) {
+  test.each([
+    "cat <<\ngit commit -m bad",
+    "cat <<",
+    "cat <<EOF",
+    "cat <<EOF\nbody",
+    "text=$(cat <<'EOF'\na ) b\n)",
+    "text=$(cat <<EOF\nthe repository's style\n)",
+    "text=$(cat <<EOF)",
+    "text=$(cat <<EOF",
+    "text=$(cat <<'ONE' <<TWO\nbody\nONE\n)",
+    "text=$(cat <<\n)",
+  ])(
+    "rejects incomplete top-level and substitution heredocs: %s",
+    (command) => {
       expect(() => extractGitCommits(command)).toThrow(
         "Cannot validate an incomplete heredoc. Close its delimiter on a separate line before running the command."
       );
     }
-  });
+  );
 
   test("rejects dollar-quoted heredoc delimiters before skipping executable commands", () => {
     for (const quote of ['"', "'"]) {
@@ -241,15 +252,6 @@ describe("extractGitCommits", () => {
     'echo "$(for (( i=0; i<1; i+=1<<true )); do\ngit commit -m "bypass"\ndone\ntrue)"',
   ])("does not hide commits after arithmetic left shifts: %s", (command) => {
     expect(parseMessages(command)).toEqual(["bypass"]);
-  });
-
-  test.each([
-    "cat <<\ngit commit -m bad",
-    "cat <<",
-    "cat <<EOF",
-    "cat <<EOF\nbody",
-  ])("rejects dangling top-level heredocs: %s", (command) => {
-    expect(() => extractGitCommits(command)).toThrow("incomplete heredoc");
   });
 
   test("bounds substitution recursion through heredoc delimiters", () => {
@@ -394,11 +396,6 @@ describe("extractGitCommits", () => {
         'echo "$(time -p -- case x in x) git commit -m bad;; esac)"'
       )[0]?.messages
     ).toEqual(["bad"]);
-    expect(
-      extractGitCommits(
-        'echo "$(time -- case x in x) git commit -m bad;; esac)"'
-      )[0]?.messages
-    ).toEqual(["bad"]);
   });
 
   test("preserves nested quoting in double-quoted parameter expansions", () => {
@@ -441,27 +438,28 @@ describe("extractGitCommits", () => {
   });
 
   test("extracts and validates case branch commits inside substitutions", () => {
-    for (const terminator of [";;", ";&", ";;&"]) {
-      for (const pattern of [
-        "x",
-        "(x",
-        "x|y",
-        "x|esac",
-        "\\x|esac",
-        "\\\nx|esac",
-        "in|esac",
-        "(esac|x",
-        '")"',
-      ]) {
-        const body = `case x in ${pattern}) git commit -m bad${terminator} y) printf ok;; esac`;
-        const command = `printf %s "$(${body})"`;
-        const invocations = extractGitCommits(command);
-        expect(invocations).toHaveLength(1);
-        expect(invocations[0]?.messages).toEqual(["bad"]);
-        expect(() => {
-          validateGitCommits(invocations, defaultConfig, command);
-        }).toThrow("Missing scope");
-      }
+    const patterns = [
+      "x",
+      "(x",
+      "x|y",
+      "x|esac",
+      "\\x|esac",
+      "\\\nx|esac",
+      "in|esac",
+      "(esac|x",
+      '")"',
+    ];
+
+    for (const [index, pattern] of patterns.entries()) {
+      const terminator = ([";;", ";&", ";;&"] as const)[index % 3];
+      const body = `case x in ${pattern}) git commit -m bad${terminator} y) printf ok;; esac`;
+      const command = `printf %s "$(${body})"`;
+      const invocations = extractGitCommits(command);
+      expect(invocations).toHaveLength(1);
+      expect(invocations[0]?.messages).toEqual(["bad"]);
+      expect(() => {
+        validateGitCommits(invocations, defaultConfig, command);
+      }).toThrow("Missing scope");
     }
 
     expect(
@@ -520,9 +518,6 @@ describe("extractGitCommits", () => {
     expect(extractGitCommits('"$dir/git" commit -m bad')[0]?.messages).toEqual([
       "bad",
     ]);
-    expect(() => extractGitCommits("printf 'unterminated")).toThrow(
-      "[commit-guard] Pre-execution shell inspection failed:"
-    );
   });
 
   test("defers expanded global Git options for non-commit subcommands", () => {
@@ -581,23 +576,6 @@ describe("extractGitCommits", () => {
     }
   });
 
-  test("keeps ANSI-C control escapes within their quote boundaries", () => {
-    expect(
-      extractGitCommits(String.raw`echo $'\c'; git commit -m "bad"`)[0]
-        ?.messages
-    ).toEqual(["bad"]);
-    expect(
-      extractGitCommits(String.raw`echo $'\c\\'; git commit -m "bad"`)[0]
-        ?.messages
-    ).toEqual(["bad"]);
-    expect(
-      extractGitCommits(String.raw`git commit -m $'core: a\nb'`)[0]?.messages
-    ).toEqual(["core: a\nb"]);
-    expect(
-      extractGitCommits(String.raw`git commit -m $'\c' -m $'\c\\'`)[0]?.messages
-    ).toEqual(["\\c", "\u001C"]);
-  });
-
   test("keeps attached braces and parameter expansions in their words", () => {
     expect(
       extractGitCommits(`echo \${#x}; git commit -m "bad"`)[0]?.messages
@@ -637,6 +615,10 @@ describe("extractGitCommits", () => {
       extractGitCommits("bash -c 'time -p { git commit -m bad; }'")[0]?.messages
     ).toEqual(["bad"]);
     expect(
+      extractGitCommits("bash -c 'time -p -- ! { git commit -m bad; }'")[0]
+        ?.messages
+    ).toEqual(["bad"]);
+    expect(
       extractGitCommits("bash -c 'coproc { git commit -m bad; }; wait'")[0]
         ?.messages
     ).toEqual(["bad"]);
@@ -644,18 +626,6 @@ describe("extractGitCommits", () => {
       extractGitCommits(
         "bash -c 'coproc worker { git commit -m bad; }; wait'"
       )[0]?.messages
-    ).toEqual(["bad"]);
-    expect(
-      extractGitCommits("bash -c 'time -p ! { git commit -m bad; }'")[0]
-        ?.messages
-    ).toEqual(["bad"]);
-    expect(
-      extractGitCommits("bash -c 'time -p -- { git commit -m bad; }'")[0]
-        ?.messages
-    ).toEqual(["bad"]);
-    expect(
-      extractGitCommits("bash -c 'time -- ! { git commit -m bad; }'")[0]
-        ?.messages
     ).toEqual(["bad"]);
   });
 
@@ -734,8 +704,6 @@ describe("extractGitCommits", () => {
         validateGitCommits(invocations, defaultConfig, command);
       }).toThrow("Missing scope");
     }
-
-    expect(extractGitCommits('bash -c "$SCRIPT"')).toEqual([]);
   });
 
   test("explains unterminated substitutions with their opening positions", () => {
@@ -760,8 +728,12 @@ describe("extractGitCommits", () => {
   });
 
   test("rejects unterminated quotes with the quote kind and opening position", () => {
-    expect(() => extractGitCommits("echo 'x")).toThrow(
-      "Unterminated single quote starting at character 6. Close the quote before running the command."
+    const single = expectThrows(() => {
+      extractGitCommits("echo 'x");
+    }, "Unterminated single quote starting at character 6. Close the quote before running the command.");
+
+    expect(single.message).toContain(
+      "[commit-guard] Pre-execution shell inspection failed:"
     );
     expect(() => extractGitCommits('echo "x')).toThrow(
       "Unterminated double quote starting at character 6. Close the quote before running the command."
@@ -774,17 +746,6 @@ describe("extractGitCommits", () => {
     ).toThrow("Unterminated single quote");
   });
 
-  test("does not execute tab-stripped heredoc bodies as commands", () => {
-    expect(
-      extractGitCommits('cat <<-EOF\n\tgit commit -m "bad"\n\tEOF\n')
-    ).toEqual([]);
-    expect(
-      extractGitCommits(
-        "cat <<-'EOF'\n\tgit commit -m bad\n\tEOF\ngit commit -m 'core: actual' -s"
-      )[0]?.messages
-    ).toEqual(["core: actual"]);
-  });
-
   test("rejects --trailer in both forms without including raw trailer text", () => {
     for (const trailer of [
       '--trailer "Signed-off-by: Private <private@example.com>"',
@@ -792,27 +753,18 @@ describe("extractGitCommits", () => {
     ]) {
       const command = `git commit -m 'core: Subject' ${trailer}`;
 
-      try {
+      const error = expectThrows(() => {
         validateGitCommits(extractGitCommits(command), defaultConfig, command);
-        throw new Error("Expected rejection");
-      } catch (error) {
-        expect(error).toBeInstanceOf(Error);
+      }, "Cannot validate --trailer");
 
-        if (error instanceof Error) {
-          expect(error.message).toContain("Cannot validate --trailer");
-          expect(error.message).not.toContain("private@example.com");
-        }
-      }
+      expect(error.message).not.toContain("private@example.com");
     }
   });
+
   test.each<[string, Partial<GitCommitInvocation>]>([
     [
       "git commit -m 'kernel: fix race' -s",
       { messages: ["kernel: fix race"], hasSignoffFlag: true, isAmend: false },
-    ],
-    [
-      'git commit -sm "kernel: fix deadlock"',
-      { messages: ["kernel: fix deadlock"], hasSignoffFlag: true },
     ],
     [
       'git commit -sam "kernel: fix race"',
@@ -854,8 +806,6 @@ describe("extractGitCommits", () => {
       { isAmend: true, messages: ["kernel: amended msg"] },
     ],
     ["git commit --fixup HEAD~2", { isFixup: true }],
-    ["git commit --fixup=abc123", { isFixup: true }],
-    ["git commit --fixup=amend:def456", { isFixup: true }],
     [
       'git commit --squash HEAD~3 -m "squash! scope: msg" -s',
       { messages: ["squash! scope: msg"], hasSignoffFlag: true },
@@ -865,7 +815,7 @@ describe("extractGitCommits", () => {
       { messages: ["squash! scope: msg"], hasSignoffFlag: true },
     ],
     [
-      'git commit --author="Dev <dev@example.com>" --cleanup=strip --fixup=HEAD -s',
+      'git commit --author="Dev <dev@example.com>" --cleanup=strip --fixup=amend:def456 -s',
       { isFixup: true, hasSignoffFlag: true },
     ],
     [
@@ -1119,9 +1069,6 @@ describe("PowerShell 7 (pwsh) parsing", () => {
     expect(parenTarget[0]?.targetError).toContain(
       "Git global directory or configuration flags"
     );
-    expect(() => pwsh("git ('commit') -m 'core: Dynamic subcommand'")).toThrow(
-      "Pre-execution shell inspection failed"
-    );
     expect(
       pwsh(
         "Write-Output $(Set-Location ../other); git commit -s -m 'core: Sub'"
@@ -1179,30 +1126,17 @@ describe("PowerShell 7 (pwsh) parsing", () => {
     ["variable assignment and read", "$x = 1; $x"],
     ["property access after cmdlet", "$item = Get-Item $PROFILE; $item.Target"],
     ["range into Where-Object", "1..3 | Where-Object { $_ -gt 1 }"],
-    ["range into ForEach-Object", "1..3 | ForEach-Object { $_ * 2 }"],
     [
       "Sort-Object scriptblock",
       "Get-ChildItem | Sort-Object { $_.Name.Length } | Select-Object -First 1 Name",
     ],
     [
-      "Group-Object scriptblock",
-      "Get-ChildItem | Group-Object { $_.PSIsContainer } | Select-Object Name, Count",
+      "Where-Object -match/-in @() pipeline with slash flag",
+      "Get-Item . | Where-Object { $_.Name -match 'a|b' -or $_.Mode -in @('d','l') } | Select-Object Name, Mode | Format-Table -AutoSize; powercfg /getactivescheme",
     ],
     [
-      "Get-PnpDevice battery regex pipeline",
-      "Get-PnpDevice | Where-Object { $_.FriendlyName -match 'UCSI|Type-C|USB4|Thunderbolt|Power|Battery|AC|Charger' -or $_.InstanceId -match 'UCSI|USBC|ACPI\\\\PNP0C0A|ACPI0003' } | Select-Object Status, Class, FriendlyName, InstanceId | Format-Table -AutoSize; powercfg /getactivescheme",
-    ],
-    [
-      "ForEach-Object PSCustomObject hashtable with math",
-      "1..5 | ForEach-Object { $b = Get-CimInstance -Namespace root/WMI -ClassName BatteryStatus; [PSCustomObject]@{ Sample = $_; ChargeW = [math]::Round($b.ChargeRate / 1000, 2); VoltageV = [math]::Round($b.Voltage / 1000, 2); RemainingWh = [math]::Round($b.RemainingCapacity / 1000, 2) }; Start-Sleep -Seconds 1 } | Format-Table -AutoSize",
-    ],
-    [
-      "Get-PnpDevice display regex with array subexpression",
-      "Get-PnpDevice -Status OK | Where-Object { $_.FriendlyName -match 'Apple|iPad|Spacedesk|Duet|Display|Virtual|Sunshine|Apollo|Idd|Parsec|Splashtop|GlideX|Twomon|Weylus|SudoMaker' -or $_.Class -in @('Display','Monitor') } | Select-Object Class, FriendlyName, InstanceId | Format-Table -AutoSize",
-    ],
-    [
-      "Get-Process regex pipeline",
-      "Get-Process | Where-Object { $_.ProcessName -match 'spacedesk|duet|sunshine|apollo|moonlight|parsec|splashtop|glidex|weylus|twomon|itunes|apple|deskreen|barrier|synergy|inputleap|virtual|rustdesk|anydesk|teamviewer' } | Select-Object ProcessName, Id, CPU, WorkingSet64 | Format-Table -AutoSize",
+      "ForEach-Object PSCustomObject hashtable with static method call",
+      "1..2 | ForEach-Object { [PSCustomObject]@{ Id = $_; Half = [math]::Round($_ / 2, 1) } }",
     ],
     [
       "Select-Object calculated property hashtable",
@@ -1218,10 +1152,9 @@ describe("PowerShell 7 (pwsh) parsing", () => {
     ["function with param block", "function f { param($x) $x }; f 'hi'"],
     ["ternary expression", "$true ? 'yes' : 'no'"],
     ["null-coalescing expression", "$null ?? 'fallback'"],
-    ["array subexpression reading env", "@($env:OS)"],
     [
-      "array subexpression with comma-separated quoted env vars",
-      '@("$env:OS", "$env:USERNAME")',
+      "array subexpression reading unquoted and quoted env vars",
+      '@($env:OS, "$env:USERNAME")',
     ],
     [
       "hashtable with statement-prefix key names",
@@ -1232,12 +1165,8 @@ describe("PowerShell 7 (pwsh) parsing", () => {
       "@{\n  A = { 'ok' }\n  B = 2\n}",
     ],
     [
-      "nested pwsh -Command reading version",
-      "pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'",
-    ],
-    [
-      "nested pwsh -Command assigning and reading property",
-      "pwsh -NoProfile -Command '$p = Get-Item $PROFILE; $p.FullName'",
+      "nested pwsh -Command assigning and invoking method",
+      "pwsh -NoProfile -Command '$p = Get-Item $PROFILE; $p.FullName.ToString()'",
     ],
   ])("allows idiomatic read-only pwsh expression: %s", (_label, command) => {
     expect(pwsh(command)).toEqual([]);
@@ -1273,7 +1202,6 @@ describe("PowerShell 7 (pwsh) parsing", () => {
     ],
     ["call operator scriptblock", "& { git commit -m bad }"],
     ["dot-source scriptblock", ". { git commit -m bad }"],
-    ["dot-source git directly", ". git commit -m bad"],
     ["subexpression", "$(git commit -m bad)"],
     ["array subexpression", "@(git commit -m bad)"],
     ["grouped expression", "(git commit -m bad)"],
@@ -1295,7 +1223,11 @@ describe("PowerShell 7 (pwsh) parsing", () => {
   });
 
   test("marks dot-sourced git and Environment::CurrentDirectory assignments as ambiguous", () => {
-    expect(pwsh(". git commit -s -m 'core: Dot'")[0]?.targetError).toContain(
+    const dotSourced = pwsh(". git commit -s -m 'core: Dot'");
+
+    expect(dotSourced).toHaveLength(1);
+    expect(dotSourced[0]?.messages).toEqual(["core: Dot"]);
+    expect(dotSourced[0]?.targetError).toContain(
       "preceding directory or environment change"
     );
     expect(

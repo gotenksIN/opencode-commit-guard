@@ -30,8 +30,6 @@ import { Tool } from "@opencode/core/tool";
 import { ShellTool } from "@opencode/core/tool/plugin/shell";
 import { Workspace } from "@opencode/core/workspace";
 import type { Plugin } from "@opencode/plugin/effect";
-import { Document, Info } from "@opencode/schema/config";
-import { ConfigToolOutput } from "@opencode/schema/config/tool-output";
 import { LayerNode } from "@opencode/util/effect/layer-node";
 import { Global } from "@opencode/util/global";
 import { Cause, Effect, Exit, Layer, References, Scope } from "effect";
@@ -41,9 +39,7 @@ import type { JsonValue } from "../src/types.js";
 
 type HookEvent = Parameters<Parameters<Plugin.Context["tool"]["hook"]>[1]>[0];
 
-export type BeforeEvent = Exclude<HookEvent, { status: string }>;
-
-export type AfterEvent = Extract<HookEvent, { status: string }>;
+type AfterEvent = Extract<HookEvent, { status: string }>;
 
 export interface HostOptions {
   /** Plugin options passed through the real host context. */
@@ -56,12 +52,8 @@ export interface HostOptions {
   readonly workspace?: string;
   /** Shared SQLite database file; defaults to a private in-memory database. */
   readonly database?: string;
-  /** Session ID shared with another host over the same database. */
-  readonly sessionID?: Session.ID;
   /** Workspace of the created session location; defaults to the host workspace. */
   readonly sessionWorkspace?: string;
-  /** Shell tool output byte limit from OpenCode configuration. */
-  readonly maxOutputBytes?: number;
   /** Shell binary configured on the host ShellSelect service. */
   readonly shell?: string;
   /** Registers host hooks before the plugin loads, so they run first. */
@@ -110,7 +102,7 @@ export const createHost = async (input: HostOptions) => {
   const scope = await Effect.runPromise(Scope.make());
   const gitConfig = path.join(directory, "gitconfig");
   let closed = false;
-  let storageFailure: ((key: string) => boolean) | undefined;
+  let storageFailure = false;
   const denied = new Set<string>();
 
   writeFileSync(gitConfig, "");
@@ -144,22 +136,7 @@ export const createHost = async (input: HostOptions) => {
           repos: path.join(directory, "repos"),
         })
       ),
-      Config.node.replace(
-        Config.testLayer(
-          input.maxOutputBytes === undefined
-            ? []
-            : [
-                new Document({
-                  type: "document",
-                  info: new Info({
-                    tool_output: new ConfigToolOutput.Info({
-                      max_bytes: input.maxOutputBytes,
-                    }),
-                  }),
-                }),
-              ]
-        )
-      ),
+      Config.node.replace(Config.testLayer([])),
       Watcher.node.replace(Watcher.testLayer),
       PersistentPty.node.replace(disabledPty),
       ...(input.database === undefined
@@ -190,7 +167,7 @@ export const createHost = async (input: HostOptions) => {
               return {
                 ...kv,
                 set: (key, value) =>
-                  storageFailure?.(key) === true
+                  storageFailure && key.includes("baseline/")
                     ? Effect.die(new Error("Storage unavailable"))
                     : kv.set(key, value),
               };
@@ -292,20 +269,17 @@ export const createHost = async (input: HostOptions) => {
 
     const sessions = await run(Session.Service);
 
-    const session =
-      input.sessionID === undefined
-        ? await run(
-            sessions.create({
-              location: Location.Ref.make({
-                directory: AbsolutePath.make(input.directory),
-                workspaceID:
-                  input.sessionWorkspace === undefined
-                    ? ctx.location.workspaceID
-                    : Workspace.ID.make(input.sessionWorkspace),
-              }),
-            })
-          )
-        : await run(sessions.get(input.sessionID));
+    const session = await run(
+      sessions.create({
+        location: Location.Ref.make({
+          directory: AbsolutePath.make(input.directory),
+          workspaceID:
+            input.sessionWorkspace === undefined
+              ? ctx.location.workspaceID
+              : Workspace.ID.make(input.sessionWorkspace),
+        }),
+      })
+    );
 
     let pluginScope: Scope.Closeable | undefined;
 
@@ -367,7 +341,6 @@ export const createHost = async (input: HostOptions) => {
       );
 
     return {
-      session: session.id,
       close,
       execute,
       definitions,
@@ -377,41 +350,19 @@ export const createHost = async (input: HostOptions) => {
         }
       },
       reload: load,
-      failStorage: (predicate?: (key: string) => boolean) => {
-        storageFailure = predicate ?? ((key) => key.includes("baseline/"));
+      failStorage: () => {
+        storageFailure = true;
       },
       clearStorageFailure: () => {
-        storageFailure = undefined;
+        storageFailure = false;
       },
       deny: (action: string) => {
         denied.add(action);
-      },
-      hookBefore: async (
-        handler: (event: BeforeEvent) => Effect.Effect<void>
-      ) => {
-        await run(ctx.tool.hook("execute.before", handler));
       },
       hookAfter: async (
         handler: (event: AfterEvent) => Effect.Effect<void>
       ) => {
         await run(ctx.tool.hook("execute.after", handler));
-      },
-      move: async (target: string) => {
-        await run(
-          sessions.move({
-            sessionID: session.id,
-            directory: AbsolutePath.make(target),
-          })
-        );
-        await run(sessions.wait(session.id));
-        const moved = await run(sessions.get(session.id));
-
-        if (moved.location.directory !== target) {
-          throw new Error(`Session did not move to ${target}`);
-        }
-      },
-      removeSession: async () => {
-        await run(sessions.remove(session.id));
       },
     };
   } catch (error) {
