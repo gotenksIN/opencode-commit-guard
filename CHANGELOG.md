@@ -2,6 +2,13 @@
 
 All notable changes to `opencode-commit-guard` are documented in this file.
 
+## 1.4.0 (2026-12-13)
+
+- Capture commit context in a single `commit_context` turn via `toolContext.tool.call("shell", ...)` on `@opencode/plugin@^2.5.1`, running plain read-only `git rev-parse`, `git config --type=bool --get commit.gpgsign`, and `git log -10 --format=%s` (with `git symbolic-ref -q HEAD` unborn fallback), dropping `user.signingkey` capture, and removing the two-step capture handoff, temporary artifact files, watchdogs, pending state, and `execute.after` hook.
+- Collapse KV persistence to a single `baseline/${scope}` key storing `{ schema: 2, directory, workdir, gpgsign, observedScopes }` validated with `Schema.is(BaselineRecordSchema)` under per-activation `GuardState` locks, add typed `CommitContextOutput` (`Schema.Struct`) for Code Mode alongside concise text `content`, and fail fast with a `Tool.Error` when the active Windows shell falls back to `powershell` (5.1) or `cmd` instead of `pwsh`.
+- Focus `src/shell.ts` on Git commit inspection across POSIX and PowerShell 7: add mode-aware PowerShell 7 expression scanning, top-level POSIX `case` tracking, `timeout`/`nice`/`stdbuf`/`setsid` unwrapping, `git.cmd` recognition, and deferred `git` global-option errors so unrelated non-Git dynamic commands, parameter expansions, heredoc backticks, and PowerShell constructs pass without false positives, while still rejecting ambiguous `git` invocations and literal `git commit` inside `eval`, `Invoke-Expression`/`iex`, `Start-Process`/`saps`/`start`, and expanded shell bodies.
+- Raise `peerDependencies["@opencode/plugin"]` to `^2.5.1`, update `@opencode/core`, `@opencode/plugin`, `ultracite`, `oxlint`, and `oxfmt` to latest versions, rewrite unit and in-process `@opencode/core` host tests (including real `pwsh` E2E coverage), and update `AGENTS.md` and `README.md`.
+
 ## 1.3.0 (2026-11-28)
 
 - Manage each pending capture's temporary directory and private `0o600` file descriptor on a per-attempt `Scope.Closeable` forked from the plugin activation scope with two separate `Effect.acquireRelease` registrations, `Effect.uninterruptibleMask` + `onExit` handoff rollback, and isolated per-attempt unload cleanup while keeping cross-platform `node:fs` open and same-fd checks.
