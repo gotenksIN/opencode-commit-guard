@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { Plugin, Tool } from "@opencode/plugin/effect";
 import { Cause, Clock, Effect, Exit, Schema, Scope } from "effect";
+import { Base64 } from "effect/encoding";
 
 import {
   captureStatus,
@@ -176,8 +177,7 @@ const rememberExpired = (state: GuardState, command: string) => {
 const expiredCaptureError = () =>
   new GuardError({
     reason: "expired",
-    message:
-      "[commit-guard] This commit_context capture command expired after 20 seconds before it was claimed. Call commit_context right before committing and run the returned command immediately, unchanged, in the foreground.",
+    message: `[commit-guard] This commit_context capture command expired after ${captureTimeout / 1000} seconds before it was claimed. Call commit_context right before committing and run the returned command immediately, unchanged, in the foreground.`,
   });
 
 const sweep = Effect.fnUntraced(function* sweepPending(state: GuardState) {
@@ -773,15 +773,18 @@ const handleBeforeExecute = Effect.fnUntraced(function* before(
   const trimmed = command.trim();
 
   const modified = [...state.pending.values()].find((item) => {
-    const encoded = /-EncodedCommand (?<payload>[A-Za-z0-9+/=]+)$/u.exec(
-      item.command
-    )?.groups?.payload;
+    const encodedPath = Base64.encode(item.artifactPath);
+    const slashArtifact = item.artifactPath.replaceAll("\\", "/");
+    const slashDirectory = item.directory.replaceAll("\\", "/");
 
     return (
       item.command.trim() === trimmed ||
       command.includes(item.command) ||
       command.includes(item.artifactPath) ||
-      (encoded !== undefined && command.includes(encoded))
+      command.includes(slashArtifact) ||
+      command.includes(item.directory) ||
+      command.includes(slashDirectory) ||
+      command.includes(encodedPath)
     );
   });
 

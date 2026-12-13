@@ -489,79 +489,34 @@ exit "$status"' bash '${script.replaceAll("'", "'\\''")}' ${quoted} 2>/dev/null`
 const windowsCaptureCommand = (path: string, watchdogSeconds: number) => {
   const watchdogMs = Math.round(watchdogSeconds * 1000);
 
-  const script = `$ErrorActionPreference = 'Stop'
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$lines = [Collections.Generic.List[string]]::new()
-$lines.Add('CTX1')
-function gitResult([string]$arguments) {
-  $info = [Diagnostics.ProcessStartInfo]::new('git', $arguments)
-  $info.UseShellExecute = $false
-  $info.CreateNoWindow = $true
-  $info.RedirectStandardOutput = $true
-  $info.RedirectStandardError = $true
-  $p = [Diagnostics.Process]::new()
-  $p.StartInfo = $info
-  $memory = [IO.MemoryStream]::new()
-  $started = $false
-  try {
-    $started = $p.Start()
-    if (!$started) { throw 'Git did not start' }
-    $p.BeginErrorReadLine()
-    $buffer = [byte[]]::new(4096)
-    while ($true) {
-      $task = $p.StandardOutput.BaseStream.ReadAsync($buffer, 0, $buffer.Length)
-      $remaining = ${watchdogMs} - [int]$clock.ElapsedMilliseconds
-      if ($remaining -le 0 -or !$task.Wait($remaining)) { throw 'Capture timed out' }
-      $count = $task.Result
-      if ($count -eq 0) { break }
-      if ($memory.Length + $count -gt ${maxBytes}) { throw 'Capture exceeds size limit' }
-      $memory.Write($buffer, 0, $count)
-    }
-    $remaining = ${watchdogMs} - [int]$clock.ElapsedMilliseconds
-    if ($remaining -le 0 -or !$p.WaitForExit($remaining)) { throw 'Capture timed out' }
-    return @{ Code = $p.ExitCode; Bytes = $memory.ToArray() }
-  } finally {
-    if ($started -and !$p.HasExited) { try { $p.Kill($true) } catch {} }
-    $p.Dispose()
-    $memory.Dispose()
-  }
-}
-function field([string]$arguments) {
-  $result = gitResult $arguments
-  if ($result.Code -ne 0) { throw 'Git capture failed' }
-  $lines.Add([Convert]::ToBase64String($result.Bytes))
-}
-try {
-  field 'rev-parse --show-toplevel'
-  field 'rev-parse --absolute-git-dir'
-  field 'rev-parse --path-format=absolute --git-common-dir'
-  $branch = gitResult 'symbolic-ref -q --short HEAD'
-  if ($branch.Code -eq 0) { $lines.Add('branch'); $lines.Add([Convert]::ToBase64String($branch.Bytes)) }
-  elseif ($branch.Code -eq 1) { $lines.Add('detached'); $lines.Add('') }
-  else { throw 'Invalid branch' }
-  $head = gitResult 'rev-parse --verify HEAD'
-  if ($head.Code -eq 0) {
-    $lines.Add('head'); $lines.Add([Convert]::ToBase64String($head.Bytes))
-    field 'log -10 -z --format=%B%x00'
-  } elseif ($head.Code -eq 128 -and (gitResult 'symbolic-ref -q HEAD').Code -eq 0 -and (gitResult 'status --porcelain').Code -eq 0) {
-    $lines.Add('unborn'); $lines.Add(''); $lines.Add('')
-  } else { throw 'Invalid HEAD' }
-  foreach ($arguments in @('config --type=bool --get commit.gpgsign', 'config --get user.signingkey')) {
-    $result = gitResult $arguments
-    if ($result.Code -eq 0) { $lines.Add('set'); $lines.Add([Convert]::ToBase64String($result.Bytes)) }
-    elseif ($result.Code -eq 1) { $lines.Add('unset'); $lines.Add('') }
-    else { $lines.Add('error'); $lines.Add('') }
-  }
-  $lines.Add('END')
-  $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "\`n") + "\`n")
-  if ($bytes.Length -gt ${maxBytes} -or $clock.ElapsedMilliseconds -ge ${watchdogMs}) { throw 'Capture exceeds limits' }
-  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Base64.encode(path)}'))
-  $file = [IO.FileStream]::new($path, [IO.FileMode]::Truncate, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-  try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
-  [Console]::Write("RECEIPT_OK\`n")
-} catch { exit 1 }`;
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$w=[Diagnostics.Stopwatch]::StartNew()",
+    "$l=@('CTX1')",
+    "function e($x){[Convert]::ToBase64String($x)}",
+    `function t{$r=${watchdogMs}-[int]$w.ElapsedMilliseconds;if($r -le 0){throw 2};$r}`,
+    `function g($a){$p=[Diagnostics.Process]@{StartInfo=[Diagnostics.ProcessStartInfo]@{FileName='git';Arguments=$a;UseShellExecute=0;CreateNoWindow=1;RedirectStandardOutput=1;RedirectStandardError=1}};$m=[IO.MemoryStream]::new();$s=$false;try{if(!($s=$p.Start())){throw 1};$p.BeginErrorReadLine();$b=[byte[]]::new(4096);while($true){$q=$p.StandardOutput.BaseStream.ReadAsync($b,0,4096);if(!$q.Wait((t))){throw 2};if(!($c=$q.Result)){break};if($m.Length+$c -gt ${maxBytes}){throw 3};$m.Write($b,0,$c)};if(!$p.WaitForExit((t))){throw 2};@{C=$p.ExitCode;B=$m.ToArray()}}finally{if($s -and !$p.HasExited){try{$p.Kill($true)}catch{}};$p.Dispose();$m.Dispose()}}`,
+    "function f($a){$r=g $a;if($r.C){throw 4};e $r.B}",
+    [
+      "try{",
+      "$l+=(f 'rev-parse --show-toplevel'),(f 'rev-parse --absolute-git-dir'),(f 'rev-parse --path-format=absolute --git-common-dir');",
+      "$r=g 'symbolic-ref -q --short HEAD';",
+      "$l+=if(!$r.C){'branch',(e $r.B)}elseif($r.C -eq 1){'detached',''}else{throw 5};",
+      "$r=g 'rev-parse --verify HEAD';",
+      "$l+=if(!$r.C){'head',(e $r.B),(f 'log -10 -z --format=%B%x00')}elseif($r.C -eq 128 -and !(g 'symbolic-ref -q HEAD').C -and !(g 'status --porcelain').C){'unborn','',''}else{throw 6};",
+      "foreach($a in 'config --type=bool --get commit.gpgsign','config --get user.signingkey'){$r=g $a;$l+=if(!$r.C){'set',(e $r.B)}elseif($r.C -eq 1){'unset',''}else{'error',''}};",
+      "$l+='END';",
+      "$u=[Text.Encoding]::UTF8;",
+      "$o=$u.GetBytes(($l -join [char]10)+[char]10);",
+      `if($o.Length -gt ${maxBytes} -or $w.ElapsedMilliseconds -ge ${watchdogMs}){throw 7};`,
+      `$k=[IO.FileStream]::new($u.GetString([Convert]::FromBase64String('${Base64.encode(path)}')),5,2,7);`,
+      "try{$k.Write($o,0,$o.Length)}finally{$k.Dispose()};",
+      "[Console]::Write('RECEIPT_OK'+[char]10)",
+      "}catch{exit 1}",
+    ].join(""),
+  ].join(";");
 
-  return `pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Base64.encode(Buffer.from(script, "utf16le"))}`;
+  return `pwsh -NoLogo -NoProfile -NonInteractive -Command '${script.replaceAll("'", "''")}'`;
 };
 
 const acquireCaptureArtifact = Effect.fnUntraced(function* acquireArtifact() {

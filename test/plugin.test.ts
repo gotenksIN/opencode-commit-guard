@@ -104,13 +104,8 @@ const artifactOf = (command: string) => {
     return posix;
   }
 
-  const encoded = /-EncodedCommand (?<encoded>[A-Za-z0-9+/=]+)$/u.exec(command)
-    ?.groups?.encoded;
-
-  const decoded = Buffer.from(encoded ?? "", "base64").toString("utf16le");
-
-  const encodedPath = /\$path = .*FromBase64String\('(?<path>[^']+)'\)/u.exec(
-    decoded
+  const encodedPath = /FromBase64String\(''(?<path>[A-Za-z0-9+/=]+)''\)/u.exec(
+    command
   )?.groups?.path;
 
   if (encodedPath === undefined) {

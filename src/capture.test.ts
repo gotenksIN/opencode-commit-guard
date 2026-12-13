@@ -10,6 +10,7 @@ import {
 import path from "node:path";
 
 import { Effect, Exit, Scope } from "effect";
+import { Base64 } from "effect/encoding";
 
 import { createTempRepo } from "../test/helpers.test-utils.js";
 import {
@@ -188,26 +189,24 @@ describe("private context capture", () => {
     }
   );
 
-  test("generates an uncompressed pwsh Windows command with a private encoded path", async () => {
+  test("generates a compact single-line pwsh Windows command with a private encoded path", async () => {
     await withPending(
       (pending) => {
+        const encodedPath = Base64.encode(pending.artifactPath);
+
         expect(pending.command).toStartWith(
-          "pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand "
+          "pwsh -NoLogo -NoProfile -NonInteractive -Command '"
         );
-        expect(pending.command).toMatch(/-EncodedCommand [A-Za-z0-9+/=]+$/u);
-        expect(pending.command.length).toBeLessThan(32_767);
-
-        const encoded = /-EncodedCommand (?<payload>[A-Za-z0-9+/=]+)$/u.exec(
-          pending.command
-        )?.groups?.payload;
-
-        const decoded = Buffer.from(encoded ?? "", "base64").toString(
-          "utf16le"
-        );
-
-        expect(decoded).not.toContain("Invoke-Expression");
-        expect(decoded).not.toContain("taskkill.exe");
-        expect(decoded).toContain("$p.Kill($true)");
+        expect(pending.command).toEndWith("'");
+        expect(pending.command).toContain(encodedPath);
+        expect(pending.command.length - encodedPath.length).toBeLessThan(2000);
+        expect(pending.command).not.toMatch(/["\\\r\n]/u);
+        expect(pending.command).not.toContain("Invoke-Expression");
+        expect(pending.command).not.toContain("taskkill.exe");
+        expect(pending.command).not.toContain("powershell.exe");
+        expect(pending.command).not.toContain("cmd.exe");
+        expect(pending.command).not.toContain("gzip");
+        expect(pending.command).toContain("$p.Kill($true)");
       },
       15,
       "win32"
