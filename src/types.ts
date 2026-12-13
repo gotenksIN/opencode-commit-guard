@@ -40,6 +40,9 @@ export interface ShellToken {
   readonly substitutions?: readonly string[];
   readonly expansion?: boolean;
   readonly grouped?: boolean;
+  readonly expression?: boolean;
+  readonly invocation?: "&" | ".";
+  readonly envMutator?: boolean;
   readonly heredoc?: { readonly body: string; readonly quoted: boolean };
   readonly hereString?: { readonly body: string; readonly quoted: boolean };
 }

@@ -2040,38 +2040,264 @@ const scanPwshWordFragment = (command: string, i: number, nesting: number) => {
   return null;
 };
 
-const scanPwshWord = (command: string, start: number, nesting: number) => {
+const pwshStatementPrefixes = new Set(["return", "throw", "exit"]);
+
+const pwshEnvMutatorPattern =
+  /\$\{?env:|\[(?:System\.)?Environment\]::CurrentDirectory/iu;
+
+type PwshBraceKind =
+  | "hash-key"
+  | "hash-value-pending"
+  | "hash-value"
+  | "script";
+
+interface PwshTokenizerState {
+  tokens: ShellToken[];
+  braceStack: PwshBraceKind[];
+  inExpression: boolean;
+  atCommandHead: boolean;
+  insideParens: boolean;
+}
+
+const readPwshAssignmentOperator = (command: string, i: number) => {
+  const ch = command[i];
+
+  if (ch === "=") {
+    return "=";
+  }
+
+  if (
+    (ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%") &&
+    command[i + 1] === "="
+  ) {
+    return `${ch}=`;
+  }
+
+  if (ch === "?" && command[i + 1] === "?" && command[i + 2] === "=") {
+    return "??=";
+  }
+
+  return null;
+};
+
+const markPwshEnvMutators = (tokens: ShellToken[]) => {
+  for (let index = tokens.length - 1; index >= 0; index -= 1) {
+    const token = tokens[index];
+
+    if (token === undefined || token.type === "operator") {
+      break;
+    }
+
+    if (token.type === "word" && pwshEnvMutatorPattern.test(token.value)) {
+      tokens[index] = { ...token, envMutator: true };
+    }
+  }
+};
+
+const isPwshDotInvocation = (command: string, i: number) => {
+  if (command[i] !== ".") {
+    return false;
+  }
+
+  const next = command[i + 1];
+
+  return (
+    next === undefined ||
+    isPwshHorizontalSpace(next) ||
+    isPwshNewline(next) ||
+    next === "$" ||
+    isPwshSingleQuote(next) ||
+    isPwshDoubleQuote(next) ||
+    next === "(" ||
+    next === "{"
+  );
+};
+
+const scanPwshBracketEnd = (command: string, start: number) => {
+  let depth = 1;
+  let i = start + 1;
+  let atWordStart = true;
+
+  while (i < command.length) {
+    const stepped = stepPwshSubexpression(command, i, atWordStart, 0);
+
+    if (stepped !== null) {
+      i = stepped;
+      atWordStart = false;
+      continue;
+    }
+
+    const ch = command[i] ?? "";
+
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+
+    atWordStart = isPwshWordSeparator(ch);
+    i += 1;
+  }
+
+  return null;
+};
+
+const tryConsumePwshParamBlock = (
+  command: string,
+  start: number,
+  state: PwshTokenizerState
+) => {
+  let pos = start;
+  const substitutions: string[] = [];
+
+  while (command[pos] === "[") {
+    const bracketEnd = scanPwshBracketEnd(command, pos);
+
+    if (bracketEnd === null) {
+      return null;
+    }
+
+    substitutions.push(command.slice(pos + 1, bracketEnd - 1));
+    pos = skipPwshTrivia(command, bracketEnd);
+  }
+
+  if (
+    command.slice(pos, pos + 5).toLowerCase() !== "param" ||
+    /[\p{L}\p{N}_]/u.test(command[pos + 5] ?? "")
+  ) {
+    return null;
+  }
+
+  const parenPos = skipPwshTrivia(command, pos + 5);
+
+  if (command[parenPos] !== "(") {
+    return null;
+  }
+
+  const sub = consumePwshSubexpression(command, parenPos - 1, 0);
+
+  substitutions.push(sub.content);
+  state.tokens.push(
+    {
+      type: "word",
+      value: command.slice(start, sub.end),
+      expression: true,
+      grouped: true,
+      substitutions,
+    },
+    { type: "operator", value: ";" }
+  );
+  state.inExpression = false;
+  state.atCommandHead = true;
+
+  return sub.end;
+};
+
+const isPwshUnaryExpressionStart = (first: string, second: string) =>
+  first === "," ||
+  (first === "+" && second === "+") ||
+  (first === "-" && second === "-") ||
+  ((first === "+" || first === "-") && /[0-9$([]/u.test(second)) ||
+  (first === "!" && !/[\p{L}\p{N}_]/u.test(second));
+
+const isPwshExpressionStartChar = (
+  command: string,
+  start: number,
+  state: PwshTokenizerState
+) => {
+  if (state.braceStack.at(-1) === "hash-key") {
+    return true;
+  }
+
   const first = command[start] ?? "";
   const second = command[start + 1] ?? "";
 
-  if (
-    first === "@" &&
-    (isPwshSingleQuote(second) || isPwshDoubleQuote(second))
-  ) {
-    return scanPwshHereString(command, start, nesting);
+  return (
+    isPwshSingleQuote(first) ||
+    isPwshDoubleQuote(first) ||
+    isPwshVariableStart(command, start) ||
+    (first === "$" && (second === "{" || second === "(")) ||
+    (first === "@" &&
+      (second === "(" ||
+        isPwshSingleQuote(second) ||
+        isPwshDoubleQuote(second))) ||
+    first === "[" ||
+    /^[0-9]/u.test(first) ||
+    isPwshUnaryExpressionStart(first, second)
+  );
+};
+
+interface PwshScannedWord extends PwshWordResult {
+  quoted?: boolean;
+  pureQuotedStarter?: boolean;
+}
+
+const isPwshWordStop = (
+  command: string,
+  i: number,
+  stopAtAssignment: boolean
+) => {
+  const ch = command[i] ?? "";
+
+  return (
+    isPwshWordSeparator(ch) ||
+    ch === ">" ||
+    (ch === "<" && command[i + 1] === "#") ||
+    (ch === "@" && command[i + 1] === "{") ||
+    (stopAtAssignment && readPwshAssignmentOperator(command, i) !== null)
+  );
+};
+
+const scanPwshAtWord = (command: string, start: number, nesting: number) => {
+  if (command[start] !== "@") {
+    return null;
   }
 
-  if (first === "@" && /^[\p{L}\p{N}_]/u.test(second)) {
+  const second = command[start + 1] ?? "";
+
+  if (isPwshSingleQuote(second) || isPwshDoubleQuote(second)) {
+    return {
+      ...scanPwshHereString(command, start, nesting),
+      quoted: false,
+      pureQuotedStarter: false,
+    };
+  }
+
+  if (/^[\p{L}\p{N}_]/u.test(second)) {
     throw inspectionError(
       "Cannot inspect PowerShell splatting (@var) reliably. Supply literal arguments."
     );
   }
 
+  return null;
+};
+
+const scanPwshWord = (
+  command: string,
+  start: number,
+  nesting: number,
+  stopAtAssignment: boolean
+) => {
+  const atWord = scanPwshAtWord(command, start, nesting);
+
+  if (atWord !== null) {
+    return atWord;
+  }
+
   let content = "";
   let expansion = false;
+  let quoted = false;
+  let firstQuoteEnd: number | undefined;
+  const hereString: PwshWordResult["hereString"] = undefined;
   const substitutions: string[] = [];
   let i = start;
 
-  while (i < command.length) {
+  while (i < command.length && !isPwshWordStop(command, i, stopAtAssignment)) {
     const ch = command[i] ?? "";
-
-    if (
-      isPwshWordSeparator(ch) ||
-      ch === ">" ||
-      (ch === "<" && command[i + 1] === "#")
-    ) {
-      break;
-    }
 
     const fragment: ScanResult | null = scanPwshWordFragment(
       command,
@@ -2080,6 +2306,11 @@ const scanPwshWord = (command: string, start: number, nesting: number) => {
     );
 
     if (fragment !== null) {
+      if (isPwshSingleQuote(ch) || isPwshDoubleQuote(ch)) {
+        quoted = true;
+        firstQuoteEnd ??= i === start ? fragment.end : undefined;
+      }
+
       content += fragment.content;
       expansion ||= fragment.expansion === true;
       substitutions.push(...(fragment.substitutions ?? []));
@@ -2092,18 +2323,147 @@ const scanPwshWord = (command: string, start: number, nesting: number) => {
     i += 1;
   }
 
-  return { content, end: i, expansion, substitutions };
+  const nextAfterQuote =
+    firstQuoteEnd === undefined ? undefined : command[firstQuoteEnd];
+
+  const pureQuotedStarter =
+    firstQuoteEnd !== undefined &&
+    (i === firstQuoteEnd ||
+      (nextAfterQuote !== undefined && ".,[+?:".includes(nextAfterQuote)));
+
+  return {
+    content,
+    end: i,
+    expansion,
+    substitutions,
+    quoted,
+    pureQuotedStarter,
+    hereString,
+  };
+};
+
+const markPwshHashValueStarted = (state: PwshTokenizerState) => {
+  if (state.braceStack.at(-1) === "hash-value-pending") {
+    state.braceStack[state.braceStack.length - 1] = "hash-value";
+  }
+};
+
+const resetPwshStatement = (state: PwshTokenizerState) => {
+  state.inExpression = false;
+  state.atCommandHead = true;
+};
+
+const readPwshInvocationOrAssignment = (
+  command: string,
+  i: number,
+  state: PwshTokenizerState
+) => {
+  const ch = command[i] ?? "";
+
+  if (ch === "&") {
+    if (!state.inExpression && state.atCommandHead) {
+      const next = skipPwshTrivia(command, i + 1);
+
+      if (command[next] === "{") {
+        state.tokens.push({ type: "operator", value: "&" });
+        resetPwshStatement(state);
+      } else {
+        state.tokens.push({ type: "word", value: "&", invocation: "&" });
+        state.atCommandHead = false;
+      }
+
+      return i + 1;
+    }
+
+    state.tokens.push({ type: "operator", value: "&" });
+    resetPwshStatement(state);
+
+    return i + 1;
+  }
+
+  if (
+    !state.inExpression &&
+    state.atCommandHead &&
+    isPwshDotInvocation(command, i)
+  ) {
+    const next = skipPwshTrivia(command, i + 1);
+
+    if (command[next] === "{") {
+      state.tokens.push({ type: "operator", value: "." });
+      resetPwshStatement(state);
+    } else {
+      state.tokens.push({ type: "word", value: ".", invocation: "." });
+      state.atCommandHead = false;
+    }
+
+    return i + 1;
+  }
+
+  if (state.inExpression) {
+    const assign = readPwshAssignmentOperator(command, i);
+
+    if (assign !== null) {
+      markPwshEnvMutators(state.tokens);
+      state.tokens.push({ type: "operator", value: assign });
+
+      if (state.braceStack.at(-1) === "hash-key") {
+        state.braceStack[state.braceStack.length - 1] = "hash-value-pending";
+      }
+
+      resetPwshStatement(state);
+
+      return i + assign.length;
+    }
+  }
+
+  return null;
+};
+
+const markPwshHashValuePending = (state: PwshTokenizerState) => {
+  const top = state.braceStack.at(-1);
+
+  if (top === "hash-value" || top === "hash-key") {
+    state.braceStack[state.braceStack.length - 1] = "hash-value-pending";
+  }
+};
+
+const readPwshBraceOrSeparator = (ch: string, state: PwshTokenizerState) => {
+  if (ch === "{") {
+    markPwshHashValueStarted(state);
+    state.braceStack.push("script");
+  } else if (ch === "}") {
+    state.braceStack.pop();
+  } else if (
+    ch === ";" &&
+    (state.braceStack.at(-1) === "hash-value" ||
+      state.braceStack.at(-1) === "hash-value-pending")
+  ) {
+    state.braceStack[state.braceStack.length - 1] = "hash-key";
+  } else if (ch === "|") {
+    markPwshHashValuePending(state);
+  }
+
+  state.tokens.push({ type: "operator", value: ch });
+  resetPwshStatement(state);
 };
 
 const readPwshPunctuation = (
   command: string,
   i: number,
-  tokens: ShellToken[]
+  state: PwshTokenizerState
 ) => {
   const pair = command.slice(i, i + 2);
 
-  if (pair === "&&" || pair === "||") {
-    tokens.push({ type: "operator", value: pair });
+  if (pair === "&&" || pair === "||" || pair === "@{") {
+    if (pair === "@{") {
+      markPwshHashValueStarted(state);
+      state.braceStack.push("hash-key");
+    } else {
+      markPwshHashValuePending(state);
+    }
+
+    state.tokens.push({ type: "operator", value: pair });
+    resetPwshStatement(state);
 
     return i + 2;
   }
@@ -2111,20 +2471,35 @@ const readPwshPunctuation = (
   const ch = command[i] ?? "";
 
   if (isPwshNewline(ch)) {
-    tokens.push({ type: "operator", value: "\n" });
+    state.tokens.push({ type: "operator", value: "\n" });
+
+    if (state.braceStack.at(-1) === "hash-value") {
+      state.braceStack[state.braceStack.length - 1] = "hash-key";
+    }
+
+    resetPwshStatement(state);
 
     return i + (ch === "\r" && command[i + 1] === "\n" ? 2 : 1);
   }
 
   if (ch === "(") {
     const sub = consumePwshSubexpression(command, i - 1, 0);
-    tokens.push({
+
+    markPwshHashValueStarted(state);
+
+    if (!state.inExpression && state.atCommandHead) {
+      state.inExpression = true;
+    }
+
+    state.tokens.push({
       type: "word",
       value: command.slice(i, sub.end),
       expansion: true,
       grouped: true,
+      expression: state.inExpression ? true : undefined,
       substitutions: [sub.content],
     });
+    state.atCommandHead = false;
 
     return sub.end;
   }
@@ -2135,39 +2510,130 @@ const readPwshPunctuation = (
     );
   }
 
-  if ("|;{}".includes(ch)) {
-    tokens.push({ type: "operator", value: ch });
+  if ("{};|".includes(ch)) {
+    readPwshBraceOrSeparator(ch, state);
 
     return i + 1;
   }
 
-  if (ch === "&") {
-    const atStart = tokens.length === 0 || tokens.at(-1)?.type === "operator";
-    tokens.push({ type: atStart ? "word" : "operator", value: "&" });
-
-    return i + 1;
-  }
-
-  return null;
+  return readPwshInvocationOrAssignment(command, i, state);
 };
 
-const tokenizePwsh = (command: string) => {
-  const tokens: ShellToken[] = [];
+const tryEmitPwshKeyword = (
+  word: PwshScannedWord,
+  state: PwshTokenizerState
+) => {
+  if (word.quoted === true || word.expansion === true) {
+    return false;
+  }
+
+  const lowered = word.content.toLowerCase();
+
+  if (
+    !state.inExpression &&
+    state.atCommandHead &&
+    state.braceStack.at(-1) !== "hash-key" &&
+    pwshStatementPrefixes.has(lowered)
+  ) {
+    markPwshHashValueStarted(state);
+    state.tokens.push({ type: "operator", value: lowered });
+    resetPwshStatement(state);
+
+    return true;
+  }
+
+  if (state.insideParens && state.inExpression && lowered === "in") {
+    state.tokens.push({ type: "operator", value: "in" });
+    resetPwshStatement(state);
+
+    return true;
+  }
+
+  return false;
+};
+
+const stepPwshWordToken = (
+  command: string,
+  i: number,
+  state: PwshTokenizerState
+) => {
+  const ch = command[i] ?? "";
+
+  if (!state.inExpression && state.atCommandHead) {
+    const paramEnd = tryConsumePwshParamBlock(command, i, state);
+
+    if (paramEnd !== null) {
+      return paramEnd;
+    }
+  }
+
+  const potentialExprStart =
+    !state.inExpression &&
+    state.atCommandHead &&
+    isPwshExpressionStartChar(command, i, state);
+
+  const word = scanPwshWord(
+    command,
+    i,
+    0,
+    state.inExpression || potentialExprStart
+  );
+
+  if (word.end <= i) {
+    throw inspectionError(
+      `Unexpected PowerShell token "${ch}" at character ${i + 1}.`
+    );
+  }
+
+  if (tryEmitPwshKeyword(word, state)) {
+    return word.end;
+  }
+
+  if (
+    potentialExprStart &&
+    (!(isPwshSingleQuote(ch) || isPwshDoubleQuote(ch)) ||
+      word.pureQuotedStarter)
+  ) {
+    state.inExpression = true;
+  }
+
+  markPwshHashValueStarted(state);
+  state.tokens.push({
+    type: "word",
+    value: word.content,
+    substitutions: word.substitutions,
+    expansion: word.expansion,
+    expression: state.inExpression ? true : undefined,
+    hereString: word.hereString,
+  });
+  state.atCommandHead = false;
+
+  return word.end;
+};
+
+const tokenizePwsh = (command: string, insideParens = false) => {
+  const state: PwshTokenizerState = {
+    tokens: [],
+    braceStack: [],
+    inExpression: false,
+    atCommandHead: true,
+    insideParens,
+  };
+
   let i = 0;
 
   while ((i = skipPwshTrivia(command, i)) < command.length) {
-    const next = readPwshPunctuation(command, i, tokens);
+    const next = readPwshPunctuation(command, i, state);
 
     if (next !== null) {
       i = next;
       continue;
     }
 
-    const ch = command[i] ?? "";
     const redirect = /^(?:[1-6*])?(?:>>|>&1|>)/u.exec(command.slice(i))?.[0];
 
     if (redirect !== undefined) {
-      tokens.push({ type: "redirect", value: redirect });
+      state.tokens.push({ type: "redirect", value: redirect });
       i += redirect.length;
       continue;
     }
@@ -2177,30 +2643,16 @@ const tokenizePwsh = (command: string) => {
       (i + 3 >= command.length || isPwshWordSeparator(command[i + 3] ?? ""))
     ) {
       const stopped = scanPwshStopParsing(command, i + 3);
-      tokens.push(...stopped.tokens);
+      state.tokens.push(...stopped.tokens);
+      state.atCommandHead = false;
       i = stopped.end;
       continue;
     }
 
-    const word = scanPwshWord(command, i, 0);
-
-    if (word.end <= i) {
-      throw inspectionError(
-        `Unexpected PowerShell token "${ch}" at character ${i + 1}.`
-      );
-    }
-
-    tokens.push({
-      type: "word",
-      value: word.content,
-      substitutions: word.substitutions,
-      expansion: word.expansion,
-      hereString: word.hereString,
-    });
-    i = word.end;
+    i = stepPwshWordToken(command, i, state);
   }
 
-  return tokens;
+  return state.tokens;
 };
 
 const decodePwshEncodedCommand = (encoded: string) => {
@@ -2522,10 +2974,12 @@ const resolveCommandStart = (
     return findCommandStart(values);
   }
 
-  if (words[0]?.value === "&") {
+  const invocation = words[0]?.invocation;
+
+  if (invocation !== undefined) {
     if (words[1] === undefined || words[1].expansion === true) {
       throw inspectionError(
-        "Cannot inspect a dynamic PowerShell call operator (& $cmd). Use literal command words."
+        `Cannot inspect a dynamic PowerShell ${invocation === "&" ? "call" : "dot-source"} operator (${invocation} $cmd). Use literal command words.`
       );
     }
 
@@ -2536,6 +2990,7 @@ const resolveCommandStart = (
 };
 
 const isTargetMutatorCommand = (
+  words: readonly ShellToken[],
   values: readonly string[],
   start: number,
   mode: ShellMode
@@ -2544,8 +2999,9 @@ const isTargetMutatorCommand = (
 
   if (mode === "pwsh") {
     return (
-      pwshTargetMutators.has(commandName.toLowerCase()) ||
-      /^\$\{?env:/iu.test(values[0] ?? "")
+      words[0]?.invocation === "." ||
+      words.some((word) => word.envMutator === true) ||
+      pwshTargetMutators.has(commandName.toLowerCase())
     );
   }
 
@@ -2563,12 +3019,7 @@ const assertLiteralCommandName = (
     return;
   }
 
-  if (
-    mode === "pwsh" &&
-    (firstWord.hereString !== undefined ||
-      firstWord.grouped === true ||
-      /^\$\{?env:/iu.test(firstWord.value))
-  ) {
+  if (mode === "pwsh" && firstWord.expression === true) {
     return;
   }
 
@@ -2601,7 +3052,8 @@ const collectStageSubstitutions = (
         substitution,
         mode,
         mutated,
-        depth + 1
+        depth + 1,
+        mode === "pwsh" && token.grouped === true
       );
 
       invocations.push(...subResult.invocations);
@@ -2619,8 +3071,15 @@ const extractGitCommitsInternal: (
   command: string,
   mode: ShellMode,
   inheritedDirectoryChange: boolean,
-  depth: number
-) => ExtractionResult = (command, mode, inheritedDirectoryChange, depth) => {
+  depth: number,
+  insideParens?: boolean
+) => ExtractionResult = (
+  command,
+  mode,
+  inheritedDirectoryChange,
+  depth,
+  insideParens = false
+) => {
   if (depth > 12 || command.length > 262_144) {
     throw inspectionError(
       "Shell parsing limit exceeded. Simplify the unsupported syntax."
@@ -2628,7 +3087,9 @@ const extractGitCommitsInternal: (
   }
 
   const tokens =
-    mode === "pwsh" ? tokenizePwsh(command) : tokenizeShell(command);
+    mode === "pwsh"
+      ? tokenizePwsh(command, insideParens)
+      : tokenizeShell(command);
 
   const invocations: GitCommitInvocation[] = [];
   let changedDirectory = inheritedDirectoryChange;
@@ -2647,6 +3108,18 @@ const extractGitCommitsInternal: (
     const start = resolveCommandStart(words, values, mode);
 
     assertLiteralCommandName(words[start], mode);
+
+    if (mode === "pwsh" && words[start]?.expression === true) {
+      if (words.some((word) => word.envMutator === true)) {
+        changedDirectory = true;
+      }
+
+      continue;
+    }
+
+    if (isTargetMutatorCommand(words, values, start, mode)) {
+      changedDirectory = true;
+    }
 
     const invocation = extractInvocation(words, start, mode);
     const posixBody = extractShellCBody(words, start);
@@ -2678,10 +3151,6 @@ const extractGitCommitsInternal: (
           depth + 1
         ).invocations
       );
-    }
-
-    if (isTargetMutatorCommand(values, start, mode)) {
-      changedDirectory = true;
     }
 
     if (invocation !== null) {

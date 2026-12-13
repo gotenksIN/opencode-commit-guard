@@ -1095,8 +1095,169 @@ describe("PowerShell 7 (pwsh) parsing", () => {
   });
 
   test.each([
+    ["variable assignment and read", "$x = 1; $x"],
+    ["property access after cmdlet", "$item = Get-Item $PROFILE; $item.Target"],
+    ["range into Where-Object", "1..3 | Where-Object { $_ -gt 1 }"],
+    ["range into ForEach-Object", "1..3 | ForEach-Object { $_ * 2 }"],
+    [
+      "Sort-Object scriptblock",
+      "Get-ChildItem | Sort-Object { $_.Name.Length } | Select-Object -First 1 Name",
+    ],
+    [
+      "Group-Object scriptblock",
+      "Get-ChildItem | Group-Object { $_.PSIsContainer } | Select-Object Name, Count",
+    ],
+    [
+      "Get-PnpDevice battery regex pipeline",
+      "Get-PnpDevice | Where-Object { $_.FriendlyName -match 'UCSI|Type-C|USB4|Thunderbolt|Power|Battery|AC|Charger' -or $_.InstanceId -match 'UCSI|USBC|ACPI\\\\PNP0C0A|ACPI0003' } | Select-Object Status, Class, FriendlyName, InstanceId | Format-Table -AutoSize; powercfg /getactivescheme",
+    ],
+    [
+      "ForEach-Object PSCustomObject hashtable with math",
+      "1..5 | ForEach-Object { $b = Get-CimInstance -Namespace root/WMI -ClassName BatteryStatus; [PSCustomObject]@{ Sample = $_; ChargeW = [math]::Round($b.ChargeRate / 1000, 2); VoltageV = [math]::Round($b.Voltage / 1000, 2); RemainingWh = [math]::Round($b.RemainingCapacity / 1000, 2) }; Start-Sleep -Seconds 1 } | Format-Table -AutoSize",
+    ],
+    [
+      "Get-PnpDevice display regex with array subexpression",
+      "Get-PnpDevice -Status OK | Where-Object { $_.FriendlyName -match 'Apple|iPad|Spacedesk|Duet|Display|Virtual|Sunshine|Apollo|Idd|Parsec|Splashtop|GlideX|Twomon|Weylus|SudoMaker' -or $_.Class -in @('Display','Monitor') } | Select-Object Class, FriendlyName, InstanceId | Format-Table -AutoSize",
+    ],
+    [
+      "Get-Process regex pipeline",
+      "Get-Process | Where-Object { $_.ProcessName -match 'spacedesk|duet|sunshine|apollo|moonlight|parsec|splashtop|glidex|weylus|twomon|itunes|apple|deskreen|barrier|synergy|inputleap|virtual|rustdesk|anydesk|teamviewer' } | Select-Object ProcessName, Id, CPU, WorkingSet64 | Format-Table -AutoSize",
+    ],
+    [
+      "Select-Object calculated property hashtable",
+      "Get-Item . | Select-Object Name, @{ Name = 'Len'; Expression = { $_.Name.Length } }",
+    ],
+    [
+      "try/catch expression",
+      "try { Get-Item . | Out-Null; 'ok' } catch { $_.Exception.Message }",
+    ],
+    ["if statement", "if ($true) { 'ok' }"],
+    ["if statement with exit", "if ($errors.Count -gt 0) { $errors; exit 1 }"],
+    ["foreach over range", "foreach ($i in 1..2) { $i }"],
+    ["function with param block", "function f { param($x) $x }; f 'hi'"],
+    ["ternary expression", "$true ? 'yes' : 'no'"],
+    ["null-coalescing expression", "$null ?? 'fallback'"],
+    ["array subexpression reading env", "@($env:OS)"],
+    [
+      "array subexpression with comma-separated quoted env vars",
+      '@("$env:OS", "$env:USERNAME")',
+    ],
+    [
+      "hashtable with statement-prefix key names",
+      "[PSCustomObject]@{ Exit = 0; Return = 1; Throw = 2 }",
+    ],
+    [
+      "multiline hashtable with scriptblock value",
+      "@{\n  A = { 'ok' }\n  B = 2\n}",
+    ],
+    [
+      "nested pwsh -Command reading version",
+      "pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'",
+    ],
+    [
+      "nested pwsh -Command assigning and reading property",
+      "pwsh -NoProfile -Command '$p = Get-Item $PROFILE; $p.FullName'",
+    ],
+  ])("allows idiomatic read-only pwsh expression: %s", (_label, command) => {
+    expect(pwsh(command)).toEqual([]);
+  });
+
+  test.each([
+    ["variable assignment", "$out = git commit -m bad"],
+    ["tight variable assignment", "$out=git commit -m bad"],
+    ["compound assignment", "$out += git commit -m bad"],
+    ["null-coalescing assignment", "$out ??= git commit -m bad"],
+    ["multi-target assignment", "$a, $b = git commit -m bad"],
+    ["type-constrained assignment", "[string]$x = git commit -m bad"],
+    ["hashtable value", "@{ A = git commit -m bad }"],
+    [
+      "multiline hashtable value after newline",
+      "@{\n  A =\n  git commit -m bad\n}",
+    ],
+    [
+      "multiline hashtable pipeline value after pipe newline",
+      "@{\n  A = 1 |\n  git commit -m bad\n}",
+    ],
+    [
+      "multiline hashtable leading-pipe value",
+      "@{\n  A = 1\n  | git commit -m bad\n}",
+    ],
+    [
+      "multiline hashtable standalone-pipe value",
+      "@{\n  A = 1\n  |\n  git commit -m bad\n}",
+    ],
+    [
+      "multiline hashtable chain value after && newline",
+      "@{\n  A = 1 &&\n  git commit -m bad\n}",
+    ],
+    ["call operator scriptblock", "& { git commit -m bad }"],
+    ["dot-source scriptblock", ". { git commit -m bad }"],
+    ["dot-source git directly", ". git commit -m bad"],
+    ["subexpression", "$(git commit -m bad)"],
+    ["array subexpression", "@(git commit -m bad)"],
+    ["grouped expression", "(git commit -m bad)"],
+    ["return prefix", "return git commit -m bad"],
+    ["throw prefix", "throw git commit -m bad"],
+    ["exit prefix", "exit git commit -m bad"],
+    ["foreach collection", "foreach ($i in git commit -m bad) { $i }"],
+    ["function param block body", "function f { param($x) git commit -m bad }"],
+    [
+      "function attributed param block body",
+      "function f { [CmdletBinding()] param([string]$x) git commit -m bad }",
+    ],
+    ["command-mode option with equals", "git commit --date=now -m bad"],
+  ])("extracts git commit through %s", (_label, command) => {
+    const commits = pwsh(command);
+
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.messages).toEqual(["bad"]);
+  });
+
+  test("marks dot-sourced git and Environment::CurrentDirectory assignments as ambiguous", () => {
+    expect(pwsh(". git commit -s -m 'core: Dot'")[0]?.targetError).toContain(
+      "preceding directory or environment change"
+    );
+    expect(
+      pwsh(
+        "[Environment]::CurrentDirectory = '/other'; git commit -s -m 'core: Mutated'"
+      )[0]?.targetError
+    ).toContain("preceding directory or environment change");
+    expect(
+      pwsh(
+        "[System.Environment]::CurrentDirectory = '/other'; git commit -s -m 'core: Mutated'"
+      )[0]?.targetError
+    ).toContain("preceding directory or environment change");
+    expect(
+      pwsh(
+        [
+          "$",
+          "{env:GIT_DIR} = '/other/.git'; git commit -s -m 'core: Mutated'",
+        ].join("")
+      )[0]?.targetError
+    ).toContain("preceding directory or environment change");
+    expect(
+      pwsh("@{ Path = '.'; Action = 'cd' }; git commit -s -m 'core: Clean'")[0]
+        ?.targetError
+    ).toBeUndefined();
+  });
+
+  test.each([
     ["splatting", "git commit @args"],
     ["dynamic call operator", "& $cmd commit -m 'core: Dynamic'"],
+    ["tight dynamic call operator", "&$cmd commit -m 'core: Dynamic'"],
+    ["assigned dynamic call operator", "$out = & $cmd"],
+    ["tight assigned dynamic call operator", "$out=&$cmd"],
+    ["return dynamic call operator", "return & $cmd"],
+    ["parenthesized call operator", "& ('git') commit -m bad"],
+    ["dynamic dot-source", ". $script"],
+    ["tight dynamic dot-source", ".$script"],
+    ["assigned dynamic dot-source", "$out = . $script"],
+    ["dynamic command word", "git$x commit -m bad"],
+    ["dynamic double-quoted suffix command", 'git"$x" commit -m bad'],
+    ["dynamic double-quoted prefix command", '"$x"git commit -m bad'],
+    ["dynamic slash-separated path command", '"$dir"/git commit -m bad'],
+    ["dynamic subexpression command", "g$(echo it) commit -m bad"],
+    ["dynamic path command", "C:\\$dir\\git.exe commit -m bad"],
     ["stop-parsing env var", "git commit --% -m %MSG%"],
     ["stop-parsing quoted args", 'git commit --% -s -m "core: Stop parsing"'],
     ["stop-parsing smart quotes", "git commit --% -m \u201Ccore: Smart\u201D"],
