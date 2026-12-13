@@ -12,12 +12,12 @@ export default {
     "anti-slop/no-runtime-typeof": ["error", { allowInTypeGuards: false }],
     "landmines-testing/no-flake-masking": [
       "error",
-      { allow: { "src/capture.test.ts": 3, "test/plugin.test.ts": 36 } },
+      { allow: { "test/plugin.test.ts": 18 } },
     ],
   },
   overrides: [
     {
-      files: ["src/capture.ts", "src/shell.ts"],
+      files: ["src/shell.ts"],
       rules: {
         "no-bitwise": ["error", { allow: ["&", "|"] }],
       },

@@ -42,7 +42,7 @@
     "ultracite": "latest"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.4.1",
+    "@opencode/plugin": "^2.5.1",
     "effect": "^4.1.0"
   },
   "engines": {

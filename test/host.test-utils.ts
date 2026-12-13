@@ -34,17 +34,7 @@ import { Document, Info } from "@opencode/schema/config";
 import { ConfigToolOutput } from "@opencode/schema/config/tool-output";
 import { LayerNode } from "@opencode/util/effect/layer-node";
 import { Global } from "@opencode/util/global";
-import {
-  Cause,
-  Clock,
-  Duration,
-  Effect,
-  Exit,
-  Layer,
-  References,
-  Scope,
-} from "effect";
-import { TestClock } from "effect/testing";
+import { Cause, Effect, Exit, Layer, References, Scope } from "effect";
 
 import plugin from "../index.js";
 import type { JsonValue } from "../src/types.js";
@@ -52,6 +42,8 @@ import type { JsonValue } from "../src/types.js";
 type HookEvent = Parameters<Parameters<Plugin.Context["tool"]["hook"]>[1]>[0];
 
 export type BeforeEvent = Exclude<HookEvent, { status: string }>;
+
+export type AfterEvent = Extract<HookEvent, { status: string }>;
 
 export interface HostOptions {
   /** Plugin options passed through the real host context. */
@@ -72,8 +64,6 @@ export interface HostOptions {
   readonly maxOutputBytes?: number;
   /** Shell binary configured on the host ShellSelect service. */
   readonly shell?: string;
-  /** Provide a plugin-scoped Effect TestClock instead of the live clock. */
-  readonly testClock?: boolean;
   /** Registers host hooks before the plugin loads, so they run first. */
   readonly setup?: (
     ctx: Plugin.Context
@@ -317,9 +307,6 @@ export const createHost = async (input: HostOptions) => {
           )
         : await run(sessions.get(input.sessionID));
 
-    const testClock =
-      input.testClock === true ? await run(TestClock.make()) : undefined;
-
     let pluginScope: Scope.Closeable | undefined;
 
     const load = async (options: Plugin.Context["options"] = {}) => {
@@ -332,11 +319,7 @@ export const createHost = async (input: HostOptions) => {
         .effect({ ...ctx, options })
         .pipe(Scope.provide(current));
 
-      await run(
-        testClock === undefined
-          ? loaded
-          : loaded.pipe(Effect.provideService(Clock.Clock, testClock))
-      );
+      await run(loaded);
     };
 
     await load(input.options);
@@ -395,7 +378,7 @@ export const createHost = async (input: HostOptions) => {
       },
       reload: load,
       failStorage: (predicate?: (key: string) => boolean) => {
-        storageFailure = predicate ?? ((key) => key.includes("snap/"));
+        storageFailure = predicate ?? ((key) => key.includes("baseline/"));
       },
       clearStorageFailure: () => {
         storageFailure = undefined;
@@ -403,18 +386,15 @@ export const createHost = async (input: HostOptions) => {
       deny: (action: string) => {
         denied.add(action);
       },
-      hook: async (
-        name: "execute.before",
+      hookBefore: async (
         handler: (event: BeforeEvent) => Effect.Effect<void>
       ) => {
-        await run(ctx.tool.hook(name, handler));
+        await run(ctx.tool.hook("execute.before", handler));
       },
-      advance: async (milliseconds: number) => {
-        if (testClock === undefined) {
-          throw new Error("Host testClock is not enabled");
-        }
-
-        await run(testClock.adjust(Duration.millis(milliseconds)));
+      hookAfter: async (
+        handler: (event: AfterEvent) => Effect.Effect<void>
+      ) => {
+        await run(ctx.tool.hook("execute.after", handler));
       },
       move: async (target: string) => {
         await run(
