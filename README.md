@@ -1,7 +1,7 @@
 # opencode-commit-guard
 
 This OpenCode V2 plugin checks Git commit messages before an agent runs `git commit`.
-It requires `@opencode/plugin` 2.4.1 or newer and `effect` 4.1.0 or newer.
+It requires `@opencode/plugin` 2.5.1 or newer and `effect` 4.1.0 or newer.
 
 ## Overview
 
@@ -10,8 +10,9 @@ If a `git commit` breaks a formatting rule, the plugin rejects the tool call wit
 The error lists each violation and shows a conforming example, so the agent can fix the message and retry.
 
 Before the first commit in each session and checkout, the agent captures a Git baseline with the `commit_context` tool.
+`commit_context` runs three read-only Git checks through OpenCode's `shell` tool in one turn, stores the baseline, and returns both human-readable rules and typed Code Mode output.
 The baseline records the effective `commit.gpgsign` setting, which determines whether a commit needs a signoff.
-On Windows, context capture and command inspection target PowerShell 7 (`pwsh`).
+On Windows, the plugin requires PowerShell 7 (`pwsh`) and rejects `powershell` (5.1) and `cmd`.
 
 The plugin does not change Git hooks or repository configuration.
 
@@ -58,13 +59,9 @@ The plugin rejects unknown options, including `requireSignoff`.
 ## Usage
 
 1. Ask your agent to commit changes in your repository.
-2. Before the first commit in a session and checkout, your agent calls `commit_context` and runs the returned capture command in the foreground shell.
-   Approve that shell command when OpenCode prompts you.
-3. Wait for `Frozen commit baseline` in the shell output.
-   That report confirms the active baseline and lists the commit rules for the checkout.
-
-`RECEIPT_OK` confirms only that the shell wrote the capture file.
-It does not authorize a commit.
+2. Before the first commit in a session and checkout, your agent calls `commit_context`.
+   Approve the nested read-only `git` shell commands when OpenCode prompts you.
+3. Wait for `commit_context` to return `Frozen commit baseline` with the commit rules for the checkout.
 
 Ask your agent to refresh the baseline (`commit_context` with `refresh: true`) after you switch branches, change signing settings, or change commit instructions.
 
